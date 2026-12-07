@@ -1,4 +1,5 @@
 /target/
 *.png
 !docs/screenshot.png
+!share/omadraw.png
 .DS_Store

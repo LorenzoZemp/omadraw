@@ -401,6 +401,12 @@ impl OmadrawApp {
                 self.last_synced_version = guard.version;
                 self.last_gui_fingerprint = fp;
                 self.last_gui_file_path = self.file_path.clone();
+            } else {
+                for gp in &mut guard.doc.pages {
+                    if let Some(lp) = self.doc.page(&gp.id) {
+                        gp.camera = lp.camera;
+                    }
+                }
             }
         }
         self.sync_server_meta();

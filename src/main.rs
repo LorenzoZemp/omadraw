@@ -73,14 +73,19 @@ fn main() {
         CliDispatch::RunGui(file) => file,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("omadraw")
+        .with_title("omadraw")
+        .with_inner_size([1280.0, 800.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     // Disable EGL vsync so Wayland workspace switches (when the compositor suspends
     // `wl_surface::frame` callbacks) never block `eglSwapBuffers` on the GUI thread.
     let options = eframe::NativeOptions {
         vsync: false,
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("omadraw")
-            .with_title("omadraw")
-            .with_inner_size([1280.0, 800.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -136,4 +141,17 @@ fn main() {
         eprintln!("Failed to start omadraw: {e}");
         std::process::exit(1);
     }
+}
+
+fn load_window_icon() -> Option<Arc<egui::IconData>> {
+    const ICON_BYTES: &[u8] = include_bytes!("../share/omadraw.png");
+    let decoded = image::load_from_memory(ICON_BYTES).ok()?;
+    let resized = decoded.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    }))
 }

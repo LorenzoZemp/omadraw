@@ -629,9 +629,13 @@ fn handle_request(
         (Method::Post, "/api/screenshot") => match read_body_string(&mut req) {
             Ok(body) => match parse_screenshot_payload(&body) {
                 Ok(p) => {
-                    let (doc, ui_state) = {
+                    let (doc, ui_state, zoom_req) = {
                         let guard = board.lock().expect("shared board lock poisoned");
-                        (guard.doc.clone(), guard.ui_state.clone())
+                        (
+                            guard.doc.clone(),
+                            guard.ui_state.clone(),
+                            guard.zoom_to_fit_requested,
+                        )
                     };
                     let snap = (theme_snapshot)();
                     let out_path = p.out.unwrap_or_else(|| {
@@ -649,6 +653,13 @@ fn handle_request(
                         preview.show_comments = ui_state.show_comments;
                         preview.show_shortcuts = ui_state.show_shortcuts;
                         preview.selected_ids = ui_state.selected_ids;
+                        if zoom_req {
+                            preview.last_canvas_rect = egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(p.width as f32, p.height as f32),
+                            );
+                            preview.zoom_to_fit();
+                        }
                         Ok(render_window_png(&mut preview, p.width, p.height, &[]))
                     } else {
                         let aabb = p.bounds.map(|[x, y, w, h]| Aabb::from_xywh(x, y, w, h));
