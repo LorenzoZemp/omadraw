@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Omadraw
+Name[da]=Omadraw
+Name[ar]=أومادرو
+Comment=Fast native infinite canvas and diagramming app for Omarchy
+Comment[da]=Hurtigt indbygget uendeligt lærred og diagramværktøj til Omarchy
+Comment[ar]=لوحة رسم لانهائية سريعة وأداة مخططات أصلية لنظام أومارشي
+Exec=omadraw %f
+Icon=omadraw
+Terminal=false
+Categories=Graphics;VectorGraphics;Utility;
+StartupWMClass=omadraw
+MimeType=application/x-omadraw;

@@ -59,27 +59,12 @@ pub enum ServerCommand {
     },
 }
 
-const BUNDLED_SKILL_MD: &str = r#"---
-name: omadraw
-description: Create, inspect, edit, lint, and export .omadraw diagrams via the omadraw CLI and live HTTP API.
----
+const BUNDLED_SKILL_MD: &str = include_str!("../skill/SKILL.md");
+const BUNDLED_REFERENCE_MD: &str = include_str!("../skill/REFERENCE.md");
 
-# omadraw
-
-Use `omadraw` to inspect and manipulate `.omadraw` canvases either headlessly (`--file <path>`) or against a running GUI instance (`--doc <id|name>` or most recent window).
-
-## Quick Commands
-
-- `omadraw docs --json` — list running instances
-- `omadraw new <name> [--dir <path>] [--headless]` — create a new `.omadraw` file
-- `omadraw inspect` / `shapes` / `bindings` / `pages` / `comments` / `lint`
-- `omadraw add <geo|text|note|frame|line|draw>` — add shapes
-- `omadraw update <id>` / `delete <ids...>` / `connect <from> <to>`
-- `omadraw arrange <align|distribute|stack|group|ungroup|reparent|z> ...`
-- `omadraw batch` / `mermaid` / `screenshot` / `export` / `save`
-"#;
-
-/// Installs the bundled `omadraw` agent skill into `~/.agents/skills/omadraw/SKILL.md`.
+/// Installs the bundled `omadraw` agent skill (`SKILL.md` + `REFERENCE.md`) into
+/// `~/.agents/skills/omadraw/` and links it into `~/.gemini/config/skills/omadraw`
+/// and `~/.claude/skills/omadraw` when those parent directories exist.
 pub fn install_bundled_skill() -> Result<Vec<PathBuf>, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -91,8 +76,36 @@ pub fn install_bundled_skill() -> Result<Vec<PathBuf>, String> {
             skill_dir.display()
         )
     })?;
-    let skill_path = skill_dir.join("SKILL.md");
-    std::fs::write(&skill_path, BUNDLED_SKILL_MD)
-        .map_err(|e| format!("Failed to write skill file {}: {e}", skill_path.display()))?;
-    Ok(vec![skill_path])
+
+    let mut installed = Vec::new();
+    for (filename, content) in [
+        ("SKILL.md", BUNDLED_SKILL_MD),
+        ("REFERENCE.md", BUNDLED_REFERENCE_MD),
+    ] {
+        let dest = skill_dir.join(filename);
+        std::fs::write(&dest, content)
+            .map_err(|e| format!("Failed to write skill file {}: {e}", dest.display()))?;
+        installed.push(dest);
+    }
+
+    #[cfg(unix)]
+    {
+        for link_parent in [
+            home.join(".gemini").join("config").join("skills"),
+            home.join(".claude").join("skills"),
+        ] {
+            if link_parent.is_dir() {
+                let link_path = link_parent.join("omadraw");
+                if std::fs::symlink_metadata(&link_path).is_ok() {
+                    let _ = std::fs::remove_dir_all(&link_path)
+                        .or_else(|_| std::fs::remove_file(&link_path));
+                }
+                if std::os::unix::fs::symlink(&skill_dir, &link_path).is_ok() {
+                    installed.push(link_path);
+                }
+            }
+        }
+    }
+
+    Ok(installed)
 }
