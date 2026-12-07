@@ -1,0 +1,595 @@
+use egui::Key;
+
+use crate::model::geometry::{reorder_z, ZOrderOp};
+use crate::model::GeoKind;
+
+use super::OmadrawApp;
+
+/// Active interactive canvas tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Hand,
+    Draw,
+    Eraser,
+    Arrow,
+    Line,
+    Text,
+    Note,
+    Geo(GeoKind),
+    Frame,
+    Comment,
+}
+
+impl Tool {
+    pub fn shortcut_badge(self) -> &'static str {
+        match self {
+            Tool::Select => "V",
+            Tool::Hand => "H",
+            Tool::Draw => "D",
+            Tool::Eraser => "E",
+            Tool::Arrow => "A",
+            Tool::Line => "L",
+            Tool::Text => "T",
+            Tool::Note => "N",
+            Tool::Geo(GeoKind::Ellipse) => "O",
+            Tool::Geo(_) => "R",
+            Tool::Frame => "F",
+            Tool::Comment => "C",
+        }
+    }
+}
+
+pub struct ShortcutDoc {
+    pub section_key: &'static str,
+    pub action_key: &'static str,
+    pub keys: &'static str,
+}
+
+pub const SHORTCUT_DOCS: &[ShortcutDoc] = &[
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.select",
+        keys: "V / 1",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.hand",
+        keys: "H / Space",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.draw",
+        keys: "D / 2",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.eraser",
+        keys: "E / 3",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.arrow",
+        keys: "A / 4",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.line",
+        keys: "L",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.text",
+        keys: "T / 5",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.note",
+        keys: "N / 6",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.rectangle",
+        keys: "R / 7",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.ellipse",
+        keys: "O",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "tool.frame",
+        keys: "F",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.tools",
+        action_key: "comments.title",
+        keys: "C",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "view.zoom_in",
+        keys: "+ / =",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "view.zoom_out",
+        keys: "-",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "view.zoom_reset",
+        keys: "Shift+0",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "view.zoom_to_fit",
+        keys: "Shift+1",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "view.toggle_grid",
+        keys: "G",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "view.toggle_minimap",
+        keys: "M",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "shortcuts.title",
+        keys: "? / F1",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.undo",
+        keys: "Ctrl+Z",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.redo",
+        keys: "Ctrl+Shift+Z",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "file.save",
+        keys: "Ctrl+S",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "file.open",
+        keys: "Ctrl+O",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.copy",
+        keys: "Ctrl+C",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.paste",
+        keys: "Ctrl+V",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.duplicate",
+        keys: "Ctrl+D",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.group",
+        keys: "Ctrl+G",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.ungroup",
+        keys: "Ctrl+Shift+G",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.lock",
+        keys: "Ctrl+L",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.bring_to_front",
+        keys: "] / Shift+]",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.send_to_back",
+        keys: "[ / Shift+[",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "edit.delete",
+        keys: "Del / Backspace",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "file.quit",
+        keys: "Q / Ctrl+Q",
+    },
+];
+
+/// Processes global and single-key shortcuts for `OmadrawApp`.
+/// Single-key shortcuts are suppressed whenever any text field or inline editor has focus.
+pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text_focused: bool) {
+    let (
+        cmd,
+        shift,
+        alt,
+        escape,
+        f1,
+        question_text,
+        space_down,
+        q_pressed,
+        z_pressed,
+        y_pressed,
+        s_pressed,
+        o_pressed,
+        n_pressed,
+        c_pressed,
+        v_pressed,
+        d_pressed,
+        a_pressed,
+        g_pressed,
+        l_pressed,
+        del_pressed,
+        plus_pressed,
+        minus_pressed,
+        zero_pressed,
+        one_pressed,
+        two_pressed,
+        three_pressed,
+        four_pressed,
+        five_pressed,
+        six_pressed,
+        seven_pressed,
+        bracket_l,
+        bracket_r,
+        arrow_left,
+        arrow_right,
+        arrow_up,
+        arrow_down,
+    ) = ctx.input(|i| {
+        let m = i.modifiers;
+        let q_text = i.events.iter().any(|e| match e {
+            egui::Event::Text(t) => t == "?",
+            _ => false,
+        });
+        (
+            m.command || m.ctrl,
+            m.shift,
+            m.alt,
+            i.key_pressed(Key::Escape),
+            i.key_pressed(Key::F1),
+            q_text,
+            i.key_down(Key::Space),
+            i.key_pressed(Key::Q),
+            i.key_pressed(Key::Z),
+            i.key_pressed(Key::Y),
+            i.key_pressed(Key::S),
+            i.key_pressed(Key::O),
+            i.key_pressed(Key::N),
+            i.key_pressed(Key::C),
+            i.key_pressed(Key::V),
+            i.key_pressed(Key::D),
+            i.key_pressed(Key::A),
+            i.key_pressed(Key::G),
+            i.key_pressed(Key::L),
+            i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+            i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+            i.key_pressed(Key::Minus),
+            i.key_pressed(Key::Num0),
+            i.key_pressed(Key::Num1),
+            i.key_pressed(Key::Num2),
+            i.key_pressed(Key::Num3),
+            i.key_pressed(Key::Num4),
+            i.key_pressed(Key::Num5),
+            i.key_pressed(Key::Num6),
+            i.key_pressed(Key::Num7),
+            i.key_pressed(Key::OpenBracket),
+            i.key_pressed(Key::CloseBracket),
+            i.key_pressed(Key::ArrowLeft),
+            i.key_pressed(Key::ArrowRight),
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowDown),
+        )
+    });
+
+    app.space_panning = !text_focused && space_down;
+
+    if escape {
+        if app.pending_close_confirm {
+            app.pending_close_confirm = false;
+            return;
+        }
+        if app.show_shortcuts {
+            app.show_shortcuts = false;
+            return;
+        }
+        if app.editing_shape_id.is_some() {
+            app.commit_inline_edit();
+            return;
+        }
+        app.cancel_active_interaction();
+        app.selected_ids.clear();
+        app.tool = Tool::Select;
+        return;
+    }
+
+    if f1 || (!text_focused && question_text) {
+        app.show_shortcuts = !app.show_shortcuts;
+        return;
+    }
+
+    // Modifier shortcuts work globally (except text-field copy/paste/undo when typing into a field).
+    if cmd && !alt {
+        if q_pressed {
+            app.request_quit(ctx);
+            return;
+        }
+        if s_pressed {
+            if shift {
+                app.trigger_save_as(ctx);
+            } else {
+                app.trigger_save(ctx);
+            }
+            return;
+        }
+        if o_pressed {
+            app.trigger_open(ctx);
+            return;
+        }
+        if n_pressed {
+            app.new_document();
+            return;
+        }
+        if !text_focused {
+            if z_pressed {
+                if shift {
+                    app.redo();
+                } else {
+                    app.undo();
+                }
+                return;
+            }
+            if y_pressed {
+                app.redo();
+                return;
+            }
+            if c_pressed {
+                if shift {
+                    app.copy_canvas_png_to_clipboard();
+                } else {
+                    app.copy_selected_shapes();
+                }
+                return;
+            }
+            if v_pressed {
+                app.paste_from_clipboard();
+                return;
+            }
+            if d_pressed {
+                app.duplicate_selected();
+                return;
+            }
+            if a_pressed {
+                app.select_all();
+                return;
+            }
+            if g_pressed {
+                if shift {
+                    app.ungroup_selected();
+                } else {
+                    app.group_selected();
+                }
+                return;
+            }
+            if l_pressed {
+                app.toggle_lock_selected();
+                return;
+            }
+        }
+    }
+
+    // Bare single-key shortcuts are strictly disabled when typing into any text field.
+    if text_focused || cmd || alt {
+        return;
+    }
+
+    if q_pressed {
+        app.request_quit(ctx);
+        return;
+    }
+
+    if del_pressed {
+        app.delete_selected();
+        return;
+    }
+
+    if shift {
+        if one_pressed {
+            app.zoom_to_fit();
+            return;
+        }
+        if two_pressed {
+            app.zoom_to_selection();
+            return;
+        }
+        if zero_pressed {
+            app.zoom_reset();
+            return;
+        }
+    }
+
+    if plus_pressed {
+        app.zoom_by(1.2);
+        return;
+    }
+    if minus_pressed {
+        app.zoom_by(1.0 / 1.2);
+        return;
+    }
+
+    if bracket_r {
+        let op = if shift {
+            ZOrderOp::Front
+        } else {
+            ZOrderOp::Forward
+        };
+        app.apply_z_order(op);
+        return;
+    }
+    if bracket_l {
+        let op = if shift {
+            ZOrderOp::Back
+        } else {
+            ZOrderOp::Backward
+        };
+        app.apply_z_order(op);
+        return;
+    }
+
+    let step = if shift { 10.0 } else { 1.0 };
+    if arrow_left {
+        app.nudge_selected(-step, 0.0);
+        return;
+    }
+    if arrow_right {
+        app.nudge_selected(step, 0.0);
+        return;
+    }
+    if arrow_up {
+        app.nudge_selected(0.0, -step);
+        return;
+    }
+    if arrow_down {
+        app.nudge_selected(0.0, step);
+        return;
+    }
+
+    let letter = ctx.input(|i| {
+        if i.key_pressed(Key::V) || one_pressed {
+            Some('v')
+        } else if i.key_pressed(Key::H) {
+            Some('h')
+        } else if i.key_pressed(Key::D) || two_pressed {
+            Some('d')
+        } else if i.key_pressed(Key::E) || three_pressed {
+            Some('e')
+        } else if i.key_pressed(Key::A) || four_pressed {
+            Some('a')
+        } else if i.key_pressed(Key::L) {
+            Some('l')
+        } else if i.key_pressed(Key::T) || five_pressed {
+            Some('t')
+        } else if i.key_pressed(Key::N) || six_pressed {
+            Some('n')
+        } else if i.key_pressed(Key::R) || seven_pressed {
+            Some('r')
+        } else if i.key_pressed(Key::O) {
+            Some('o')
+        } else if i.key_pressed(Key::F) {
+            Some('f')
+        } else if i.key_pressed(Key::C) {
+            Some('c')
+        } else if i.key_pressed(Key::G) {
+            Some('g')
+        } else if i.key_pressed(Key::M) {
+            Some('m')
+        } else {
+            None
+        }
+    });
+
+    if let Some(ch) = letter {
+        apply_single_key(app, ch);
+    }
+}
+
+fn apply_single_key(app: &mut OmadrawApp, ch: char) {
+    match ch {
+        'v' | '1' => app.tool = Tool::Select,
+        'h' => app.tool = Tool::Hand,
+        'd' | '2' => app.tool = Tool::Draw,
+        'e' | '3' => app.tool = Tool::Eraser,
+        'a' | '4' => app.tool = Tool::Arrow,
+        'l' => app.tool = Tool::Line,
+        't' | '5' => app.tool = Tool::Text,
+        'n' | '6' => app.tool = Tool::Note,
+        'r' | '7' => {
+            app.last_geo = GeoKind::Rectangle;
+            app.tool = Tool::Geo(GeoKind::Rectangle);
+        }
+        'o' => {
+            app.last_geo = GeoKind::Ellipse;
+            app.tool = Tool::Geo(GeoKind::Ellipse);
+        }
+        'f' => app.tool = Tool::Frame,
+        'c' => {
+            app.show_comments = !app.show_comments;
+            if app.show_comments {
+                app.tool = Tool::Comment;
+            }
+        }
+        'g' => app.show_grid = !app.show_grid,
+        'm' => app.show_minimap = !app.show_minimap,
+        '?' => app.show_shortcuts = !app.show_shortcuts,
+        _ => {}
+    }
+}
+
+/// Dispatches an `OMARCHY_LOOK_KEYS` token (e.g., `"?"`, `"C"`, `"M"`, `"R"`, `"Escape"`)
+/// cleanly during offscreen visual verification.
+pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
+    let trimmed = token.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "?" | "f1" | "question" => app.show_shortcuts = !app.show_shortcuts,
+        "escape" | "esc" => {
+            if app.pending_close_confirm {
+                app.pending_close_confirm = false;
+            } else if app.show_shortcuts {
+                app.show_shortcuts = false;
+            } else {
+                app.selected_ids.clear();
+                app.tool = Tool::Select;
+            }
+        }
+        "q" => {
+            if app.history.is_dirty(&app.doc) {
+                app.pending_close_confirm = true;
+            }
+        }
+        "shift+1" => app.zoom_to_fit(),
+        "shift+0" => app.zoom_reset(),
+        "+" | "=" => app.zoom_by(1.2),
+        "-" => app.zoom_by(1.0 / 1.2),
+        "]" => app.apply_z_order(ZOrderOp::Forward),
+        "[" => app.apply_z_order(ZOrderOp::Backward),
+        "shift+]" => app.apply_z_order(ZOrderOp::Front),
+        "shift+[" => app.apply_z_order(ZOrderOp::Back),
+        other if other.chars().count() == 1 => {
+            if let Some(ch) = other.chars().next() {
+                apply_single_key(app, ch);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl OmadrawApp {
+    pub(crate) fn apply_z_order(&mut self, op: ZOrderOp) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        self.history.record(&self.doc);
+        if let Some(page) = self.doc.active_page_mut() {
+            reorder_z(page, &ids, op);
+        }
+    }
+}
