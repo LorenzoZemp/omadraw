@@ -210,7 +210,7 @@ pub const SHORTCUT_DOCS: &[ShortcutDoc] = &[
     ShortcutDoc {
         section_key: "shortcuts.section.edit",
         action_key: "file.quit",
-        keys: "Q / Ctrl+Q",
+        keys: "Ctrl+Q",
     },
 ];
 
@@ -398,11 +398,6 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
 
     // Bare single-key shortcuts are strictly disabled when typing into any text field.
     if text_focused || cmd || alt {
-        return;
-    }
-
-    if q_pressed {
-        app.request_quit(ctx);
         return;
     }
 

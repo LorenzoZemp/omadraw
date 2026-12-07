@@ -1,7 +1,7 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
 
-use serde_json::Value;
+use crate::model::{Document, History};
 
 pub mod cli;
 pub mod lint;
@@ -9,54 +9,51 @@ pub mod mermaid;
 pub mod ops;
 pub mod server;
 
-/// Commands sent from the local HTTP agent server to the live GUI or headless handler.
-#[derive(Debug)]
-pub enum ServerCommand {
-    GetDoc {
-        reply: Sender<Result<Value, String>>,
-    },
-    GetShapes {
-        page_id: Option<String>,
-        reply: Sender<Result<Value, String>>,
-    },
-    GetBindings {
-        page_id: Option<String>,
-        reply: Sender<Result<Value, String>>,
-    },
-    GetPages {
-        reply: Sender<Result<Value, String>>,
-    },
-    GetComments {
-        page_id: Option<String>,
-        reply: Sender<Result<Value, String>>,
-    },
-    GetLint {
-        page_id: Option<String>,
-        reply: Sender<Result<Value, String>>,
-    },
-    ApplyOps {
-        ops: Vec<ops::AgentOp>,
-        reply: Sender<Result<Value, String>>,
-    },
-    Save {
-        path: Option<PathBuf>,
-        reply: Sender<Result<Value, String>>,
-    },
-    Screenshot {
-        mode: String,
-        page_id: Option<String>,
-        bounds: Option<[f32; 4]>,
-        width: u32,
-        height: u32,
-        out: Option<PathBuf>,
-        reply: Sender<Result<Value, String>>,
-    },
-    Export {
-        format: String,
-        page_id: Option<String>,
-        out: PathBuf,
-        reply: Sender<Result<Value, String>>,
-    },
+/// Lightweight snapshot of GUI display toggles mirrored for offscreen window screenshots.
+#[derive(Debug, Clone)]
+pub struct SharedUiSnapshot {
+    pub show_grid: bool,
+    pub show_minimap: bool,
+    pub show_comments: bool,
+    pub show_shortcuts: bool,
+    pub selected_ids: HashSet<String>,
+}
+
+impl Default for SharedUiSnapshot {
+    fn default() -> Self {
+        Self {
+            show_grid: true,
+            show_minimap: false,
+            show_comments: false,
+            show_shortcuts: false,
+            selected_ids: HashSet::new(),
+        }
+    }
+}
+
+/// Thread-safe board state shared between the interactive GUI and the local HTTP agent server
+/// so agent commands execute immediately even while the window is on another workspace.
+#[derive(Debug, Clone)]
+pub struct SharedBoard {
+    pub doc: Document,
+    pub history: History,
+    pub file_path: Option<PathBuf>,
+    pub version: u64,
+    pub zoom_to_fit_requested: bool,
+    pub ui_state: SharedUiSnapshot,
+}
+
+impl SharedBoard {
+    pub fn new(doc: Document, history: History, file_path: Option<PathBuf>) -> Self {
+        Self {
+            doc,
+            history,
+            file_path,
+            version: 1,
+            zoom_to_fit_requested: false,
+            ui_state: SharedUiSnapshot::default(),
+        }
+    }
 }
 
 const BUNDLED_SKILL_MD: &str = include_str!("../skill/SKILL.md");

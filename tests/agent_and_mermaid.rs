@@ -1,17 +1,16 @@
 use std::collections::BTreeMap;
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, Mutex};
 
 use omadraw::agent::cli::{http_request, try_run_cli, CliDispatch};
 use omadraw::agent::lint::{diff_lints, lint_page};
 use omadraw::agent::mermaid::render_mermaid_into_page;
 use omadraw::agent::ops::{apply_batch, AgentOp};
 use omadraw::agent::server::{discover_instances, AgentServerHandle};
-use omadraw::agent::ServerCommand;
+use omadraw::agent::SharedBoard;
 use omadraw::model::{
     ArrowRouting, Arrowhead, Document, GeoKind, History, Shape, ShapeKind, TextAlign, VerticalAlign,
 };
 use omadraw::omarchy::ThemeSnapshot;
-use omadraw::render::headless::render_canvas_png;
 use omadraw::storage::load_document;
 use serde_json::json;
 use tempfile::tempdir;
@@ -316,51 +315,25 @@ fn live_http_server_auth_ops_and_screenshot() {
     let dir = tempdir().unwrap();
     let instances_dir = dir.path().join("instances");
     let shot_out = dir.path().join("shot.png");
+    let window_shot_out = dir.path().join("window-shot.png");
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCommand>();
+    let mut doc = Document::new("Live Test");
+    doc.id = "doc_live".into();
+    let history = History::new(&doc);
+    let board = Arc::new(Mutex::new(SharedBoard::new(doc, history, None)));
+    let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let woke_cb = woke.clone();
+
     let handle = AgentServerHandle::start(
         Some(instances_dir.clone()),
-        "doc_live".into(),
-        "Live Test".into(),
-        None,
-        cmd_tx,
-        Arc::new(|| {}),
+        board.clone(),
+        Arc::new(ThemeSnapshot::default),
+        Arc::new(move || {
+            woke_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+        }),
     )
     .unwrap();
     let info = handle.info();
-
-    let worker = std::thread::spawn(move || {
-        let mut doc = Document::new("Live Test");
-        let mut history = History::new(&doc);
-        let theme = ThemeSnapshot::default();
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                ServerCommand::ApplyOps { ops, reply } => {
-                    let r = apply_batch(&mut doc, &mut history, ops)
-                        .map(|b| serde_json::to_value(b).unwrap());
-                    let _ = reply.send(r);
-                }
-                ServerCommand::GetLint { reply, .. } => {
-                    let issues = lint_page(doc.active_page().unwrap());
-                    let _ = reply.send(Ok(json!({ "count": issues.len(), "issues": issues })));
-                }
-                ServerCommand::Screenshot {
-                    width,
-                    height,
-                    out,
-                    reply,
-                    ..
-                } => {
-                    let p = out.unwrap();
-                    let img =
-                        render_canvas_png(&doc, None, &theme, None, width, height, 32.0).unwrap();
-                    img.save(&p).unwrap();
-                    let _ = reply.send(Ok(json!({ "file_path": p.to_string_lossy() })));
-                }
-                _ => {}
-            }
-        }
-    });
 
     // Unauthenticated health check succeeds
     let (code, _) = http_request(info.port, "", "GET", "/health", None).unwrap();
@@ -412,8 +385,27 @@ fn live_http_server_auth_ops_and_screenshot() {
     assert_eq!(code, 200);
     assert!(shot_out.exists());
 
+    // POST /api/screenshot (mode=window works directly even with no UI frame pump)
+    let win_shot_body = json!({
+        "mode": "window",
+        "width": 960,
+        "height": 640,
+        "out": window_shot_out.to_string_lossy()
+    })
+    .to_string();
+    let (code, _) = http_request(
+        info.port,
+        &info.token,
+        "POST",
+        "/api/screenshot",
+        Some(&win_shot_body),
+    )
+    .unwrap();
+    assert_eq!(code, 200);
+    assert!(window_shot_out.exists());
+    assert!(woke.load(std::sync::atomic::Ordering::Relaxed));
+
     drop(handle);
-    let _ = worker.join();
     assert!(!instances_dir
         .join(format!("{}.json", std::process::id()))
         .exists());

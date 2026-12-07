@@ -1,11 +1,33 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, Mutex};
 
 use omadraw::agent::cli::{try_run_cli, CliDispatch};
 use omadraw::agent::server::AgentServerHandle;
+use omadraw::agent::SharedBoard;
 use omadraw::omarchy::{OmarchyTheme, Translator};
 use omadraw::render::headless::install_fonts;
 use omadraw::ui::{render_window_png, OmadrawApp};
+
+fn install_crash_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("omadraw panic: {info}\n{bt}\n");
+        eprintln!("{msg}");
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let log_dir = home.join(".local/state/omadraw");
+            if std::fs::create_dir_all(&log_dir).is_ok() {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_dir.join("crash.log"))
+                {
+                    let _ = f.write_all(msg.as_bytes());
+                }
+            }
+        }
+    }));
+}
 
 fn parse_look_size(raw: &str) -> (u32, u32) {
     if let Some((w, h)) = raw.trim().split_once('x') {
@@ -19,6 +41,7 @@ fn parse_look_size(raw: &str) -> (u32, u32) {
 }
 
 fn main() {
+    install_crash_logger();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // `omarchy agent look app` invokes the binary with OMARCHY_LOOK_SCREENSHOT set
@@ -50,7 +73,10 @@ fn main() {
         CliDispatch::RunGui(file) => file,
     };
 
+    // Disable EGL vsync so Wayland workspace switches (when the compositor suspends
+    // `wl_surface::frame` callbacks) never block `eglSwapBuffers` on the GUI thread.
     let options = eframe::NativeOptions {
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_app_id("omadraw")
             .with_title("omadraw")
@@ -64,32 +90,44 @@ fn main() {
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             let ctx1 = cc.egui_ctx.clone();
-            let theme = OmarchyTheme::new(
+            let theme = Arc::new(OmarchyTheme::new(
                 None,
                 None,
                 None,
                 Some(Arc::new(move || ctx1.request_repaint())),
-            );
+            ));
             let ctx2 = cc.egui_ctx.clone();
             let translator = Translator::new(None, Some(Arc::new(move || ctx2.request_repaint())));
 
-            let mut app = OmadrawApp::new(initial_file, Some(theme), Some(translator), None);
+            let mut app = OmadrawApp::new(
+                initial_file,
+                Some(OmarchyTheme::new(
+                    None,
+                    None,
+                    None,
+                    Some({
+                        let c = cc.egui_ctx.clone();
+                        Arc::new(move || c.request_repaint())
+                    }),
+                )),
+                Some(translator),
+                None,
+            );
 
-            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let board = Arc::new(Mutex::new(SharedBoard::new(
+                app.doc.clone(),
+                app.history.clone(),
+                app.file_path.clone(),
+            )));
             let ctx3 = cc.egui_ctx.clone();
-            let fp = app
-                .file_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string());
+            let theme_for_server = Arc::clone(&theme);
             if let Ok(handle) = AgentServerHandle::start(
                 None,
-                app.doc.id.clone(),
-                app.doc.name.clone(),
-                fp,
-                cmd_tx,
+                Arc::clone(&board),
+                Arc::new(move || theme_for_server.snapshot()),
                 Arc::new(move || ctx3.request_repaint()),
             ) {
-                app.attach_agent_server(cmd_rx, handle);
+                app.attach_shared_board(board, handle);
             }
 
             Ok(Box::new(app))

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -9,10 +9,8 @@ use egui::{
 };
 use image::RgbaImage;
 
-use crate::agent::lint::lint_page;
-use crate::agent::ops::apply_batch;
 use crate::agent::server::AgentServerHandle;
-use crate::agent::ServerCommand;
+use crate::agent::{SharedBoard, SharedUiSnapshot};
 use crate::model::geometry::{
     align_shapes, compute_snap_guides, distribute_shapes, group_shapes, hit_test_page,
     page_content_bounds, recompute_bound_arrows, reparent_shapes, rotate_point_around,
@@ -170,9 +168,13 @@ pub struct OmadrawApp {
     pub portal_tx: Sender<PortalResult>,
     pub portal_rx: Receiver<PortalResult>,
 
-    pub agent_rx: Option<Receiver<ServerCommand>>,
+    pub shared_board: Option<Arc<Mutex<SharedBoard>>>,
     pub server_handle: Option<AgentServerHandle>,
+    last_synced_version: u64,
+    last_gui_fingerprint: [u8; 32],
+    last_gui_file_path: Option<PathBuf>,
     last_reported_meta: (String, String, Option<String>),
+    was_focused: bool,
 }
 
 impl OmadrawApp {
@@ -204,6 +206,9 @@ impl OmadrawApp {
 
         let history = History::new(&doc);
         let (portal_tx, portal_rx) = mpsc::channel();
+
+        let initial_fp = doc.content_fingerprint();
+        let initial_fp_path = file_path.clone();
 
         let mut app = Self {
             doc,
@@ -244,9 +249,13 @@ impl OmadrawApp {
             toast: None,
             portal_tx,
             portal_rx,
-            agent_rx: None,
+            shared_board: None,
             server_handle: None,
+            last_synced_version: 1,
+            last_gui_fingerprint: initial_fp,
+            last_gui_file_path: initial_fp_path,
             last_reported_meta: (String::new(), String::new(), None),
+            was_focused: false,
         };
 
         if app
@@ -262,8 +271,15 @@ impl OmadrawApp {
         app
     }
 
-    pub fn attach_agent_server(&mut self, rx: Receiver<ServerCommand>, handle: AgentServerHandle) {
-        self.agent_rx = Some(rx);
+    pub fn attach_shared_board(
+        &mut self,
+        board: Arc<Mutex<SharedBoard>>,
+        handle: AgentServerHandle,
+    ) {
+        if let Ok(guard) = board.lock() {
+            self.last_synced_version = guard.version;
+        }
+        self.shared_board = Some(board);
         self.server_handle = Some(handle);
         self.sync_server_meta();
     }
@@ -282,229 +298,73 @@ impl OmadrawApp {
         }
     }
 
-    fn poll_agent_server(&mut self, ctx: &egui::Context) {
-        let mut cmds = Vec::new();
-        if let Some(rx) = &self.agent_rx {
-            while let Ok(cmd) = rx.try_recv() {
-                cmds.push(cmd);
+    fn pull_shared_board(&mut self, ctx: &egui::Context) {
+        let Some(board) = &self.shared_board else {
+            return;
+        };
+        let mut pulled_zoom = false;
+        if let Ok(mut guard) = board.lock() {
+            if guard.version != self.last_synced_version {
+                // Preserve live viewport camera across agent mutations unless zoom_to_fit was requested.
+                let cameras: HashMap<String, Camera> = self
+                    .doc
+                    .pages
+                    .iter()
+                    .map(|p| (p.id.clone(), p.camera))
+                    .collect();
+                self.doc = guard.doc.clone();
+                for p in &mut self.doc.pages {
+                    if let Some(cam) = cameras.get(&p.id) {
+                        p.camera = *cam;
+                    }
+                }
+                self.history = guard.history.clone();
+                self.file_path = guard.file_path.clone();
+                self.last_synced_version = guard.version;
+                self.last_gui_fingerprint = self.doc.content_fingerprint();
+                self.last_gui_file_path = self.file_path.clone();
+                pulled_zoom = guard.zoom_to_fit_requested;
+                guard.zoom_to_fit_requested = false;
             }
         }
-        if !cmds.is_empty() {
-            ctx.request_repaint();
+        if pulled_zoom {
+            self.zoom_to_fit();
         }
-        for cmd in cmds {
-            self.handle_server_command(cmd);
-        }
-        if ctx.input(|i| i.focused) {
+
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
             if let Some(handle) = &self.server_handle {
                 handle.touch_focus();
             }
         }
+        self.was_focused = focused;
+    }
+
+    fn push_shared_board(&mut self) {
+        let Some(board) = &self.shared_board else {
+            return;
+        };
+        let fp = self.doc.content_fingerprint();
+        let changed = fp != self.last_gui_fingerprint || self.file_path != self.last_gui_file_path;
+        if let Ok(mut guard) = board.lock() {
+            guard.ui_state = SharedUiSnapshot {
+                show_grid: self.show_grid,
+                show_minimap: self.show_minimap,
+                show_comments: self.show_comments,
+                show_shortcuts: self.show_shortcuts,
+                selected_ids: self.selected_ids.clone(),
+            };
+            if changed {
+                guard.doc = self.doc.clone();
+                guard.history = self.history.clone();
+                guard.file_path = self.file_path.clone();
+                guard.version = guard.version.wrapping_add(1);
+                self.last_synced_version = guard.version;
+                self.last_gui_fingerprint = fp;
+                self.last_gui_file_path = self.file_path.clone();
+            }
+        }
         self.sync_server_meta();
-    }
-
-    fn handle_server_command(&mut self, cmd: ServerCommand) {
-        match cmd {
-            ServerCommand::GetDoc { reply } => {
-                let val = serde_json::json!({
-                    "id": self.doc.id,
-                    "name": self.doc.name,
-                    "active_page_id": self.doc.active_page_id,
-                    "file_path": self.file_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    "dirty": self.history.is_dirty(&self.doc),
-                    "pages_count": self.doc.pages.len(),
-                    "assets_count": self.doc.assets.len(),
-                    "comments_count": self.doc.comments.len(),
-                });
-                let _ = reply.send(Ok(val));
-            }
-            ServerCommand::GetShapes { page_id, reply } => {
-                let res = self
-                    .resolve_page(page_id.as_deref())
-                    .map(|p| serde_json::json!({ "page_id": p.id, "shapes": p.shapes }));
-                let _ = reply.send(res);
-            }
-            ServerCommand::GetBindings { page_id, reply } => {
-                let res = self
-                    .resolve_page(page_id.as_deref())
-                    .map(|p| serde_json::json!({ "page_id": p.id, "bindings": p.bindings }));
-                let _ = reply.send(res);
-            }
-            ServerCommand::GetPages { reply } => {
-                let pages: Vec<serde_json::Value> = self
-                    .doc
-                    .pages
-                    .iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "shapes_count": p.shapes.len(),
-                            "bindings_count": p.bindings.len(),
-                            "active": p.id == self.doc.active_page_id,
-                        })
-                    })
-                    .collect();
-                let _ = reply.send(Ok(serde_json::json!({
-                    "active_page_id": self.doc.active_page_id,
-                    "pages": pages,
-                })));
-            }
-            ServerCommand::GetComments { page_id, reply } => {
-                let target_pid = page_id.unwrap_or_else(|| self.doc.active_page_id.clone());
-                let comments: Vec<_> = self
-                    .doc
-                    .comments
-                    .iter()
-                    .filter(|c| c.page_id == target_pid)
-                    .cloned()
-                    .collect();
-                let _ = reply.send(Ok(serde_json::json!({
-                    "page_id": target_pid,
-                    "comments": comments,
-                })));
-            }
-            ServerCommand::GetLint { page_id, reply } => {
-                let res = self.resolve_page(page_id.as_deref()).map(|p| {
-                    let issues = lint_page(p);
-                    serde_json::json!({
-                        "page_id": p.id,
-                        "count": issues.len(),
-                        "issues": issues,
-                    })
-                });
-                let _ = reply.send(res);
-            }
-            ServerCommand::ApplyOps { ops, reply } => {
-                let res = apply_batch(&mut self.doc, &mut self.history, ops).map(|batch| {
-                    if batch.zoom_to_fit_requested {
-                        self.zoom_to_fit();
-                    }
-                    serde_json::to_value(batch).unwrap_or_default()
-                });
-                let _ = reply.send(res);
-            }
-            ServerCommand::Save { path, reply } => {
-                let target = path.or_else(|| self.file_path.clone());
-                let res = match target {
-                    Some(p) => save_document(&p, &self.doc).map(|()| {
-                        self.file_path = Some(p.clone());
-                        self.history.mark_saved(&self.doc);
-                        serde_json::json!({
-                            "saved": true,
-                            "file_path": p.to_string_lossy().to_string(),
-                        })
-                    }),
-                    None => Err("Document has no file path; pass `path` to save".to_string()),
-                };
-                let _ = reply.send(res);
-            }
-            ServerCommand::Screenshot {
-                mode,
-                page_id,
-                bounds,
-                width,
-                height,
-                out,
-                reply,
-            } => {
-                let out_path = out.unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("omadraw-shot-{}.png", now_secs()))
-                });
-                let snap = self.theme.snapshot();
-                let img_res = if mode == "window" {
-                    let mut preview = OmadrawApp::new(
-                        None,
-                        Some(OmarchyTheme::new(None, None, None, None)),
-                        None,
-                        Some(Arc::clone(&self.file_picker)),
-                    );
-                    preview.doc = self.doc.clone();
-                    preview.show_grid = self.show_grid;
-                    preview.show_minimap = self.show_minimap;
-                    preview.show_comments = self.show_comments;
-                    preview.show_shortcuts = self.show_shortcuts;
-                    preview.selected_ids = self.selected_ids.clone();
-                    Ok(render_window_png(&mut preview, width, height, &[]))
-                } else {
-                    let aabb = bounds.map(|[x, y, w, h]| Aabb::from_xywh(x, y, w, h));
-                    render_canvas_png(
-                        &self.doc,
-                        page_id.as_deref(),
-                        &snap,
-                        aabb,
-                        width,
-                        height,
-                        32.0,
-                    )
-                };
-                let res = img_res.and_then(|img| {
-                    if let Some(parent) = out_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    img.save(&out_path)
-                        .map_err(|e| format!("Failed to save screenshot: {e}"))?;
-                    Ok(serde_json::json!({
-                        "file_path": out_path.to_string_lossy().to_string(),
-                        "width": width,
-                        "height": height,
-                        "mode": mode,
-                    }))
-                });
-                let _ = reply.send(res);
-            }
-            ServerCommand::Export {
-                format,
-                page_id,
-                out,
-                reply,
-            } => {
-                let snap = self.theme.snapshot();
-                let res = match format.to_ascii_lowercase().as_str() {
-                    "svg" => {
-                        export_svg(&self.doc, page_id.as_deref(), &snap, None).and_then(|svg| {
-                            std::fs::write(&out, svg)
-                                .map_err(|e| format!("Failed to write SVG: {e}"))
-                        })
-                    }
-                    "png" => render_canvas_png(
-                        &self.doc,
-                        page_id.as_deref(),
-                        &snap,
-                        None,
-                        1600,
-                        1000,
-                        32.0,
-                    )
-                    .and_then(|img| {
-                        img.save(&out)
-                            .map_err(|e| format!("Failed to write PNG: {e}"))
-                    }),
-                    other => Err(format!("Unsupported export format: {other}")),
-                }
-                .map(|()| {
-                    serde_json::json!({
-                        "exported": true,
-                        "format": format,
-                        "out": out.to_string_lossy().to_string(),
-                    })
-                });
-                let _ = reply.send(res);
-            }
-        }
-    }
-
-    fn resolve_page(&self, page_id: Option<&str>) -> Result<&crate::model::Page, String> {
-        match page_id {
-            Some(pid) => self
-                .doc
-                .page(pid)
-                .ok_or_else(|| format!("Page '{pid}' not found")),
-            None => self
-                .doc
-                .active_page()
-                .ok_or_else(|| "Document has no active page".to_string()),
-        }
     }
 
     /// Translates `key` and applies Arabic contextual shaping + BiDi reordering when needed.
@@ -1234,7 +1094,7 @@ impl OmadrawApp {
     /// Renders one complete UI + canvas frame. Called by `eframe::App::update` and offscreen tests.
     pub fn ui_frame(&mut self, ctx: &egui::Context) {
         self.poll_portal(ctx);
-        self.poll_agent_server(ctx);
+        self.pull_shared_board(ctx);
 
         // Handle native window close intercept for unsaved changes.
         if ctx.input(|i| i.viewport().close_requested())
@@ -1245,10 +1105,13 @@ impl OmadrawApp {
             self.pending_close_confirm = true;
         }
 
-        // Expire toast if elapsed.
+        // Expire toast if elapsed; otherwise schedule a single repaint when it expires.
         if let Some(t) = &self.toast {
-            if Instant::now() >= t.expires_at {
+            let now = Instant::now();
+            if now >= t.expires_at {
                 self.toast = None;
+            } else {
+                ctx.request_repaint_after(t.expires_at.saturating_duration_since(now));
             }
         }
 
@@ -1366,6 +1229,8 @@ impl OmadrawApp {
         if self.pending_close_confirm {
             panels::show_quit_confirm_modal(self, ctx, &snap);
         }
+
+        self.push_shared_board();
     }
 
     fn show_inline_editor(&mut self, ctx: &egui::Context, snap: &ThemeSnapshot) {

@@ -3,7 +3,6 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,8 +12,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use super::ops;
-use super::ServerCommand;
+use crate::model::geometry::Aabb;
+use crate::model::Page;
+use crate::omarchy::{OmarchyTheme, ThemeSnapshot, Translator};
+use crate::render::headless::render_canvas_png;
+use crate::render::svg::export_svg;
+use crate::storage::save_document;
+use crate::ui::{render_window_png, OmadrawApp};
+
+use super::lint::lint_page;
+use super::ops::{self, apply_batch};
+use super::SharedBoard;
 
 static TOKEN_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -147,14 +155,12 @@ pub struct AgentServerHandle {
 }
 
 impl AgentServerHandle {
-    /// Starts the local loopback HTTP server on an ephemeral port (`127.0.0.1:0`) and
-    /// registers `<instances_dir>/<pid>.json` with `0600` permissions.
+    /// Starts the local loopback HTTP server on an ephemeral port (`127.0.0.1:0`),
+    /// servicing requests directly against `board` without blocking on GUI repaints.
     pub fn start(
         dir: Option<PathBuf>,
-        doc_id: String,
-        name: String,
-        file_path: Option<String>,
-        cmd_tx: Sender<ServerCommand>,
+        board: Arc<Mutex<SharedBoard>>,
+        theme_snapshot: Arc<dyn Fn() -> ThemeSnapshot + Send + Sync>,
         on_wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
         let server = Server::http("127.0.0.1:0")
@@ -164,6 +170,18 @@ impl AgentServerHandle {
             .to_ip()
             .map(|a| a.port())
             .ok_or_else(|| "Agent HTTP server did not bind an IP port".to_string())?;
+
+        let (doc_id, name, file_path) = {
+            let guard = board.lock().expect("shared board lock poisoned");
+            (
+                guard.doc.id.clone(),
+                guard.doc.name.clone(),
+                guard
+                    .file_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+            )
+        };
 
         let pid = std::process::id();
         let now = now_unix_secs();
@@ -189,11 +207,20 @@ impl AgentServerHandle {
         let thread = {
             let server = Arc::clone(&server_arc);
             let info = Arc::clone(&info_arc);
+            let registry_path_clone = registry_path.clone();
             let stop_flag = Arc::clone(&stop_flag);
             thread::Builder::new()
                 .name("omadraw-agent-server".to_string())
                 .spawn(move || {
-                    run_server_loop(server, info, cmd_tx, on_wake, stop_flag);
+                    run_server_loop(
+                        server,
+                        info,
+                        registry_path_clone,
+                        board,
+                        theme_snapshot,
+                        on_wake,
+                        stop_flag,
+                    );
                 })
                 .map_err(|e| {
                     let _ = fs::remove_file(&registry_path);
@@ -261,7 +288,9 @@ impl Drop for AgentServerHandle {
 fn run_server_loop(
     server: Arc<Server>,
     info: Arc<Mutex<InstanceInfo>>,
-    cmd_tx: Sender<ServerCommand>,
+    registry_path: PathBuf,
+    board: Arc<Mutex<SharedBoard>>,
+    theme_snapshot: Arc<dyn Fn() -> ThemeSnapshot + Send + Sync>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
     stop_flag: Arc<AtomicBool>,
 ) {
@@ -275,7 +304,14 @@ fn run_server_loop(
                     ));
                     break;
                 }
-                handle_request(req, &info, &cmd_tx, &on_wake);
+                handle_request(
+                    req,
+                    &info,
+                    &registry_path,
+                    &board,
+                    &theme_snapshot,
+                    &on_wake,
+                );
             }
             Ok(None) => {}
             Err(_) => {
@@ -375,37 +411,55 @@ fn read_body_string(req: &mut Request) -> Result<String, String> {
     Ok(body)
 }
 
-fn dispatch_cmd(
-    cmd_tx: &Sender<ServerCommand>,
-    on_wake: &Arc<dyn Fn() + Send + Sync>,
-    build_cmd: impl FnOnce(Sender<Result<Value, String>>) -> ServerCommand,
-) -> (u16, Value) {
-    let (tx, rx) = mpsc::channel();
-    if cmd_tx.send(build_cmd(tx)).is_err() {
-        return (
-            503,
-            json!({ "ok": false, "error": "Application command channel closed" }),
-        );
+fn resolve_page<'a>(
+    doc: &'a crate::model::Document,
+    page_id: Option<&str>,
+) -> Result<&'a Page, String> {
+    match page_id {
+        Some(pid) => doc
+            .page(pid)
+            .ok_or_else(|| format!("Page '{pid}' not found")),
+        None => doc
+            .active_page()
+            .ok_or_else(|| "Document has no active page".to_string()),
     }
-    (on_wake)();
-    match rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(Ok(val)) => (200, val),
-        Ok(Err(err)) => (400, json!({ "ok": false, "error": err })),
-        Err(mpsc::RecvTimeoutError::Timeout) => (
-            504,
-            json!({ "ok": false, "error": "Timed out waiting for application response" }),
-        ),
-        Err(mpsc::RecvTimeoutError::Disconnected) => (
-            503,
-            json!({ "ok": false, "error": "Application dropped reply channel" }),
-        ),
+}
+
+fn update_registry_from_board(
+    info: &Arc<Mutex<InstanceInfo>>,
+    registry_path: &Path,
+    board: &SharedBoard,
+) {
+    let fp = board
+        .file_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+    let snap = {
+        let mut guard = info.lock().expect("instance info lock poisoned");
+        if guard.doc_id == board.doc.id && guard.name == board.doc.name && guard.file_path == fp {
+            return;
+        }
+        guard.doc_id = board.doc.id.clone();
+        guard.name = board.doc.name.clone();
+        guard.file_path = fp;
+        guard.clone()
+    };
+    let _ = write_instance_file(registry_path, &snap);
+}
+
+fn res_to_http(res: Result<Value, String>) -> (u16, Value) {
+    match res {
+        Ok(val) => (200, val),
+        Err(err) => (400, json!({ "ok": false, "error": err })),
     }
 }
 
 fn handle_request(
     mut req: Request,
     info: &Arc<Mutex<InstanceInfo>>,
-    cmd_tx: &Sender<ServerCommand>,
+    registry_path: &Path,
+    board: &Arc<Mutex<SharedBoard>>,
+    theme_snapshot: &Arc<dyn Fn() -> ThemeSnapshot + Send + Sync>,
     on_wake: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let method = req.method().clone();
@@ -435,47 +489,138 @@ fn handle_request(
 
     let (status, payload) = match (method, path) {
         (Method::Get, "/api/doc") => {
-            dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::GetDoc { reply })
+            let guard = board.lock().expect("shared board lock poisoned");
+            (
+                200,
+                json!({
+                    "id": guard.doc.id,
+                    "name": guard.doc.name,
+                    "active_page_id": guard.doc.active_page_id,
+                    "file_path": guard.file_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "dirty": guard.history.is_dirty(&guard.doc),
+                    "pages_count": guard.doc.pages.len(),
+                    "assets_count": guard.doc.assets.len(),
+                    "comments_count": guard.doc.comments.len(),
+                }),
+            )
         }
-        (Method::Get, "/api/shapes") => dispatch_cmd(cmd_tx, on_wake, |reply| {
-            ServerCommand::GetShapes { page_id, reply }
-        }),
-        (Method::Get, "/api/bindings") => dispatch_cmd(cmd_tx, on_wake, |reply| {
-            ServerCommand::GetBindings { page_id, reply }
-        }),
+        (Method::Get, "/api/shapes") => {
+            let guard = board.lock().expect("shared board lock poisoned");
+            res_to_http(
+                resolve_page(&guard.doc, page_id.as_deref())
+                    .map(|p| json!({ "page_id": p.id, "shapes": p.shapes })),
+            )
+        }
+        (Method::Get, "/api/bindings") => {
+            let guard = board.lock().expect("shared board lock poisoned");
+            res_to_http(
+                resolve_page(&guard.doc, page_id.as_deref())
+                    .map(|p| json!({ "page_id": p.id, "bindings": p.bindings })),
+            )
+        }
         (Method::Get, "/api/pages") => {
-            dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::GetPages { reply })
+            let guard = board.lock().expect("shared board lock poisoned");
+            let pages: Vec<Value> = guard
+                .doc
+                .pages
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "shapes_count": p.shapes.len(),
+                        "bindings_count": p.bindings.len(),
+                        "active": p.id == guard.doc.active_page_id,
+                    })
+                })
+                .collect();
+            (
+                200,
+                json!({
+                    "active_page_id": guard.doc.active_page_id,
+                    "pages": pages,
+                }),
+            )
         }
-        (Method::Get, "/api/comments") => dispatch_cmd(cmd_tx, on_wake, |reply| {
-            ServerCommand::GetComments { page_id, reply }
-        }),
-        (Method::Get, "/api/lint") => dispatch_cmd(cmd_tx, on_wake, |reply| {
-            ServerCommand::GetLint { page_id, reply }
-        }),
+        (Method::Get, "/api/comments") => {
+            let guard = board.lock().expect("shared board lock poisoned");
+            let target_pid = page_id.unwrap_or_else(|| guard.doc.active_page_id.clone());
+            let comments: Vec<_> = guard
+                .doc
+                .comments
+                .iter()
+                .filter(|c| c.page_id == target_pid)
+                .cloned()
+                .collect();
+            (
+                200,
+                json!({
+                    "page_id": target_pid,
+                    "comments": comments,
+                }),
+            )
+        }
+        (Method::Get, "/api/lint") => {
+            let guard = board.lock().expect("shared board lock poisoned");
+            res_to_http(resolve_page(&guard.doc, page_id.as_deref()).map(|p| {
+                let issues = lint_page(p);
+                json!({
+                    "page_id": p.id,
+                    "count": issues.len(),
+                    "issues": issues,
+                })
+            }))
+        }
         (Method::Post, "/api/ops") => match read_body_string(&mut req) {
             Ok(body) => match parse_ops_payload(&body) {
-                Ok(ops_list) => dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::ApplyOps {
-                    ops: ops_list,
-                    reply,
-                }),
+                Ok(ops_list) => {
+                    let res = apply_ops_on_board(board, info, registry_path, on_wake, ops_list);
+                    res_to_http(res)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             },
             Err(e) => (400, json!({ "ok": false, "error": e })),
         },
         (Method::Post, "/api/mermaid") => match read_body_string(&mut req) {
             Ok(body) => match parse_mermaid_payload(&body) {
-                Ok(op) => dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::ApplyOps {
-                    ops: vec![op],
-                    reply,
-                }),
+                Ok(op) => {
+                    let res = apply_ops_on_board(board, info, registry_path, on_wake, vec![op]);
+                    res_to_http(res)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             },
             Err(e) => (400, json!({ "ok": false, "error": e })),
         },
         (Method::Post, "/api/save") => match read_body_string(&mut req) {
             Ok(body) => match parse_save_payload(&body) {
-                Ok(path) => {
-                    dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::Save { path, reply })
+                Ok(path_opt) => {
+                    let res = {
+                        let mut guard = board.lock().expect("shared board lock poisoned");
+                        let target = path_opt.or_else(|| guard.file_path.clone());
+                        match target {
+                            Some(p) => match save_document(&p, &guard.doc) {
+                                Ok(()) => {
+                                    guard.file_path = Some(p.clone());
+                                    let doc_snapshot = guard.doc.clone();
+                                    guard.history.mark_saved(&doc_snapshot);
+                                    guard.version = guard.version.wrapping_add(1);
+                                    update_registry_from_board(info, registry_path, &guard);
+                                    Ok(json!({
+                                        "saved": true,
+                                        "file_path": p.to_string_lossy().to_string(),
+                                    }))
+                                }
+                                Err(e) => Err(e),
+                            },
+                            None => {
+                                Err("Document has no file path; pass `path` to save".to_string())
+                            }
+                        }
+                    };
+                    if res.is_ok() {
+                        (on_wake)();
+                    }
+                    res_to_http(res)
                 }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             },
@@ -483,27 +628,98 @@ fn handle_request(
         },
         (Method::Post, "/api/screenshot") => match read_body_string(&mut req) {
             Ok(body) => match parse_screenshot_payload(&body) {
-                Ok(p) => dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::Screenshot {
-                    mode: p.mode,
-                    page_id: p.page_id,
-                    bounds: p.bounds,
-                    width: p.width,
-                    height: p.height,
-                    out: p.out,
-                    reply,
-                }),
+                Ok(p) => {
+                    let (doc, ui_state) = {
+                        let guard = board.lock().expect("shared board lock poisoned");
+                        (guard.doc.clone(), guard.ui_state.clone())
+                    };
+                    let snap = (theme_snapshot)();
+                    let out_path = p.out.unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!("omadraw-shot-{}.png", now_unix_secs()))
+                    });
+                    let img_res = if p.mode == "window" {
+                        let theme = OmarchyTheme::new(None, None, None, None);
+                        theme.set_snapshot_for_test(snap);
+                        let translator = Translator::new(None, None);
+                        let mut preview =
+                            OmadrawApp::new(None, Some(theme), Some(translator), None);
+                        preview.doc = doc;
+                        preview.show_grid = ui_state.show_grid;
+                        preview.show_minimap = ui_state.show_minimap;
+                        preview.show_comments = ui_state.show_comments;
+                        preview.show_shortcuts = ui_state.show_shortcuts;
+                        preview.selected_ids = ui_state.selected_ids;
+                        Ok(render_window_png(&mut preview, p.width, p.height, &[]))
+                    } else {
+                        let aabb = p.bounds.map(|[x, y, w, h]| Aabb::from_xywh(x, y, w, h));
+                        render_canvas_png(
+                            &doc,
+                            p.page_id.as_deref(),
+                            &snap,
+                            aabb,
+                            p.width,
+                            p.height,
+                            32.0,
+                        )
+                    };
+                    let res = img_res.and_then(|img| {
+                        if let Some(parent) = out_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        img.save(&out_path)
+                            .map_err(|e| format!("Failed to save screenshot: {e}"))?;
+                        Ok(json!({
+                            "file_path": out_path.to_string_lossy().to_string(),
+                            "width": p.width,
+                            "height": p.height,
+                            "mode": p.mode,
+                        }))
+                    });
+                    res_to_http(res)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             },
             Err(e) => (400, json!({ "ok": false, "error": e })),
         },
         (Method::Post, "/api/export") => match read_body_string(&mut req) {
             Ok(body) => match parse_export_payload(&body) {
-                Ok(p) => dispatch_cmd(cmd_tx, on_wake, |reply| ServerCommand::Export {
-                    format: p.format,
-                    page_id: p.page_id,
-                    out: p.out,
-                    reply,
-                }),
+                Ok(p) => {
+                    let doc = {
+                        let guard = board.lock().expect("shared board lock poisoned");
+                        guard.doc.clone()
+                    };
+                    let snap = (theme_snapshot)();
+                    let res = match p.format.to_ascii_lowercase().as_str() {
+                        "svg" => {
+                            export_svg(&doc, p.page_id.as_deref(), &snap, None).and_then(|svg| {
+                                fs::write(&p.out, svg)
+                                    .map_err(|e| format!("Failed to write SVG: {e}"))
+                            })
+                        }
+                        "png" => render_canvas_png(
+                            &doc,
+                            p.page_id.as_deref(),
+                            &snap,
+                            None,
+                            1600,
+                            1000,
+                            32.0,
+                        )
+                        .and_then(|img| {
+                            img.save(&p.out)
+                                .map_err(|e| format!("Failed to write PNG: {e}"))
+                        }),
+                        other => Err(format!("Unsupported export format: {other}")),
+                    }
+                    .map(|()| {
+                        json!({
+                            "exported": true,
+                            "format": p.format,
+                            "out": p.out.to_string_lossy().to_string(),
+                        })
+                    });
+                    res_to_http(res)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             },
             Err(e) => (400, json!({ "ok": false, "error": e })),
@@ -515,6 +731,32 @@ fn handle_request(
     };
 
     let _ = req.respond(json_response(status, &payload));
+}
+
+fn apply_ops_on_board(
+    board: &Arc<Mutex<SharedBoard>>,
+    info: &Arc<Mutex<InstanceInfo>>,
+    registry_path: &Path,
+    on_wake: &Arc<dyn Fn() + Send + Sync>,
+    ops_list: Vec<ops::AgentOp>,
+) -> Result<Value, String> {
+    let val = {
+        let mut guard = board.lock().expect("shared board lock poisoned");
+        let SharedBoard {
+            ref mut doc,
+            ref mut history,
+            ..
+        } = *guard;
+        let batch = apply_batch(doc, history, ops_list)?;
+        if batch.zoom_to_fit_requested {
+            guard.zoom_to_fit_requested = true;
+        }
+        guard.version = guard.version.wrapping_add(1);
+        update_registry_from_board(info, registry_path, &guard);
+        serde_json::to_value(batch).unwrap_or_default()
+    };
+    (on_wake)();
+    Ok(val)
 }
 
 fn parse_ops_payload(body: &str) -> Result<Vec<ops::AgentOp>, String> {
@@ -673,7 +915,7 @@ pub fn discover_instances(dir: Option<&Path>) -> Vec<InstanceInfo> {
         b.focused_at
             .cmp(&a.focused_at)
             .then_with(|| b.started_at.cmp(&a.started_at))
-            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| b.pid.cmp(&a.pid))
     });
     live
 }

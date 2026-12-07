@@ -586,6 +586,12 @@ impl OmarchyTheme {
         }
     }
 
+    /// Replaces the current theme snapshot directly (intended for tests/previews).
+    pub fn set_snapshot_for_test(&self, snap: ThemeSnapshot) {
+        let mut guard = self.snapshot.write().expect("theme snapshot lock poisoned");
+        *guard = snap;
+    }
+
     /// Returns the current Hyprland rounding radius in pixels.
     pub fn radius(&self) -> u8 {
         self.snapshot
