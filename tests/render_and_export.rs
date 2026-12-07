@@ -203,3 +203,45 @@ fn svg_export_contains_shapes_text_and_embedded_image() {
     assert!(svg.contains("HTTPS"));
     assert!(svg.contains("data:image/png;base64,"));
 }
+
+#[test]
+fn dot_grid_covers_ultrawide_and_zoomed_out_viewport() {
+    let mut app = omadraw::ui::OmadrawApp::new(None, None, None, None);
+    app.show_grid = true;
+    app.doc.active_page_mut().unwrap().camera.zoom = 0.25;
+    let theme = app.theme.snapshot();
+    let png = omadraw::ui::render_window_png(&mut app, 3440, 1440, &[]);
+    let bg = theme.background();
+
+    let is_dot = |x: u32, y: u32| -> bool {
+        let p = png.get_pixel(x, y);
+        (p[0] as i16 - bg.r() as i16).abs() > 3
+            || (p[1] as i16 - bg.g() as i16).abs() > 3
+            || (p[2] as i16 - bg.b() as i16).abs() > 3
+    };
+
+    let mut tl = false;
+    let mut tr = false;
+    let mut bl = false;
+    let mut br = false;
+    for y in (120..520).step_by(2) {
+        for x in (120..720).step_by(2) {
+            if is_dot(x, y) {
+                tl = true;
+            }
+            if is_dot(2500 + x, y) {
+                tr = true;
+            }
+            if is_dot(x, 750 + y) {
+                bl = true;
+            }
+            if is_dot(2500 + x, 750 + y) {
+                br = true;
+            }
+        }
+    }
+    assert!(
+        tl && tr && bl && br,
+        "missing dot grid quadrant: tl={tl} tr={tr} bl={bl} br={br}"
+    );
+}

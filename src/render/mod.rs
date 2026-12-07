@@ -337,34 +337,70 @@ pub fn paint_canvas(
 }
 
 fn paint_dot_grid(painter: &Painter, vp: ViewportTransform, theme: &ThemeSnapshot) {
-    let mut step = 24.0_f32;
-    while step * vp.camera.zoom < 14.0 {
-        step *= 2.0;
-    }
-    while step * vp.camera.zoom > 72.0 {
-        step *= 0.5;
-    }
-
     let top_left = vp.screen_to_world(vp.canvas_rect.min);
     let bottom_right = vp.screen_to_world(vp.canvas_rect.max);
+    let world_w = (bottom_right[0] - top_left[0]).max(1.0);
+    let world_h = (bottom_right[1] - top_left[1]).max(1.0);
+
+    let mut step = 24.0_f32;
+    while step * vp.camera.zoom < 18.0 {
+        step *= 2.0;
+    }
+    while step * vp.camera.zoom > 96.0 && step > 6.0 {
+        step *= 0.5;
+    }
+    // Guarantee full viewport coverage across ultrawide displays and extreme zoom-outs.
+    while ((world_w / step).ceil() + 2.0) * ((world_h / step).ceil() + 2.0) > 12_000.0 {
+        step *= 2.0;
+    }
 
     let start_x = (top_left[0] / step).floor() * step;
     let start_y = (top_left[1] / step).floor() * step;
+    let cols = ((bottom_right[0] - start_x) / step).floor().max(0.0) as usize + 1;
+    let rows = ((bottom_right[1] - start_y) / step).floor().max(0.0) as usize + 1;
 
-    let dot_color = apply_opacity(theme.muted(), if theme.light { 0.42 } else { 0.35 });
-    let radius = (1.3 * vp.camera.zoom.clamp(0.6, 1.3)).max(0.9);
+    let dot_color = apply_opacity(theme.muted(), if theme.light { 0.42 } else { 0.36 });
+    let r = (1.15 * vp.camera.zoom.clamp(0.85, 1.35)).max(1.0);
 
-    let mut x = start_x;
-    let mut count = 0usize;
-    while x <= bottom_right[0] && count < 6000 {
-        let mut y = start_y;
-        while y <= bottom_right[1] && count < 6000 {
-            let sp = vp.world_to_screen([x, y]);
-            painter.circle_filled(sp, radius, dot_color);
-            y += step;
-            count += 1;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(cols * rows * 4);
+    mesh.indices.reserve(cols * rows * 6);
+
+    for ix in 0..cols {
+        let wx = start_x + ix as f32 * step;
+        for iy in 0..rows {
+            let wy = start_y + iy as f32 * step;
+            let sp = vp.world_to_screen([wx, wy]);
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.extend_from_slice(&[
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sp.x - r, sp.y - r),
+                    uv: egui::epaint::WHITE_UV,
+                    color: dot_color,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sp.x + r, sp.y - r),
+                    uv: egui::epaint::WHITE_UV,
+                    color: dot_color,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sp.x + r, sp.y + r),
+                    uv: egui::epaint::WHITE_UV,
+                    color: dot_color,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sp.x - r, sp.y + r),
+                    uv: egui::epaint::WHITE_UV,
+                    color: dot_color,
+                },
+            ]);
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
-        x += step;
+    }
+
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
