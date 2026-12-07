@@ -89,6 +89,8 @@
   "comments.reopen": "إعادة فتح",
   "comments.resolved_badge": "محلول",
   "comments.new_thread": "تعليق جديد",
+  "comments.write_placeholder": "أضف تعليقا...",
+  "comments.post": "نشر",
   "shortcuts.title": "اختصارات لوحة المفاتيح",
   "shortcuts.close": "إغلاق",
   "shortcuts.section.tools": "الأدوات",

@@ -19,9 +19,8 @@ use crate::model::geometry::{
     ZOrderOp,
 };
 use crate::model::{
-    new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, CommentMessage,
-    CommentThread, Document, DrawPoint, GeoKind, History, Shape, ShapeKind, ShapeStyle, TextAlign,
-    VerticalAlign,
+    new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, Document,
+    DrawPoint, GeoKind, History, Shape, ShapeKind, ShapeStyle, TextAlign, VerticalAlign,
 };
 use crate::omarchy::{
     read_clipboard_image, read_clipboard_text, write_clipboard_image, FilePicker, OmarchyTheme,
@@ -144,6 +143,12 @@ pub struct InlineEditor {
     pub focus_requested: bool,
 }
 
+pub struct PendingComment {
+    pub anchor: CommentAnchor,
+    pub text: String,
+    pub focus_requested: bool,
+}
+
 pub struct Toast {
     pub message: String,
     pub is_error: bool,
@@ -175,6 +180,9 @@ pub struct OmadrawApp {
     pub comments_open_only: bool,
     pub selected_comment_id: Option<String>,
     pub comment_draft: String,
+    pub pending_comment: Option<PendingComment>,
+    pub open_comment_popover: Option<String>,
+    pub popover_reply_focus: bool,
     pub show_geo_picker: bool,
     pub show_menu: bool,
     pub show_page_menu: bool,
@@ -260,6 +268,9 @@ impl OmadrawApp {
             comments_open_only: false,
             selected_comment_id: None,
             comment_draft: String::new(),
+            pending_comment: None,
+            open_comment_popover: None,
+            popover_reply_focus: false,
             show_geo_picker: false,
             show_menu: false,
             show_page_menu: false,
@@ -1181,7 +1192,9 @@ impl OmadrawApp {
         let snap = self.theme.snapshot();
         self.apply_egui_theme(ctx, &snap);
 
-        let text_focused = self.inline_editor.is_some() || ctx.memory(|m| m.focused().is_some());
+        let text_focused = self.inline_editor.is_some()
+            || self.pending_comment.is_some()
+            || ctx.memory(|m| m.focused().is_some());
         handle_keyboard_shortcuts(self, ctx, text_focused);
 
         let rtl = self.translator.is_rtl();
@@ -1192,6 +1205,7 @@ impl OmadrawApp {
         }
 
         // Central Infinite Canvas
+        let mut canvas_vp: Option<ViewportTransform> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -1202,6 +1216,7 @@ impl OmadrawApp {
 
                 let active_cam = self.doc.active_page().map(|p| p.camera).unwrap_or_default();
                 let vp = ViewportTransform::new(rect, active_cam);
+                canvas_vp = Some(vp);
 
                 self.handle_canvas_input(ctx, &response, vp);
 
@@ -1245,13 +1260,35 @@ impl OmadrawApp {
                         &mut self.textures,
                         &opts,
                     );
+
+                    // Pending comment draft pin preview
+                    if let Some(pc) = &self.pending_comment {
+                        let wp = crate::render::comment_pin_world_pos(&page, &pc.anchor);
+                        let sp = vp.world_to_screen(wp);
+                        ui.painter().circle_filled(sp, 13.0, snap.accent());
+                        ui.painter().circle_stroke(
+                            sp,
+                            13.0,
+                            egui::Stroke::new(1.5_f32, snap.background()),
+                        );
+                        ui.painter().text(
+                            sp,
+                            egui::Align2::CENTER_CENTER,
+                            "+",
+                            FontId::proportional(13.0),
+                            snap.accent_foreground(),
+                        );
+                    }
                 }
 
                 // Inline canvas text editor overlay
                 self.show_inline_editor(ctx, &snap);
             });
 
-        // Floating HUD chrome
+        // Floating HUD chrome & comment composer / thread popovers
+        if let Some(vp) = canvas_vp {
+            panels::show_comment_popovers(self, ctx, &snap, vp);
+        }
         panels::show_top_bar(self, ctx, &snap, rtl);
         panels::show_style_inspector(self, ctx, &snap, rtl);
         panels::show_bottom_dock(self, ctx, &snap);
@@ -1623,6 +1660,21 @@ impl OmadrawApp {
         self.begin_inline_edit(&id, vp);
     }
 
+    fn hit_test_comment_pin(&self, vp: ViewportTransform, pos: Pos2) -> Option<String> {
+        let page = self.doc.active_page()?;
+        for thread in &self.doc.comments {
+            if thread.page_id != page.id {
+                continue;
+            }
+            let wp = crate::render::comment_pin_world_pos(page, &thread.anchor);
+            let sp = vp.world_to_screen(wp);
+            if pos.distance(sp) <= 15.0 {
+                return Some(thread.id.clone());
+            }
+        }
+        None
+    }
+
     fn start_primary_press(&mut self, ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
         let world = vp.screen_to_world(pos);
         if self.space_panning || self.tool == Tool::Hand {
@@ -1632,6 +1684,26 @@ impl OmadrawApp {
                 start_cam: [cam.x, cam.y],
             });
             return;
+        }
+
+        if matches!(self.tool, Tool::Select | Tool::Comment) {
+            if let Some(cid) = self.hit_test_comment_pin(vp, pos) {
+                self.pending_comment = None;
+                self.open_comment_popover = Some(cid.clone());
+                self.selected_comment_id = Some(cid);
+                self.popover_reply_focus = true;
+                return;
+            }
+        }
+        if self.tool != Tool::Comment {
+            self.open_comment_popover = None;
+            if self
+                .pending_comment
+                .as_ref()
+                .is_some_and(|p| p.text.trim().is_empty())
+            {
+                self.pending_comment = None;
+            }
         }
 
         match self.tool {
@@ -1790,23 +1862,12 @@ impl OmadrawApp {
                         y: world[1],
                     }
                 };
-                self.history.record(&self.doc);
-                let cid = new_id("comment");
-                let page_id = self.doc.active_page_id.clone();
-                self.doc.comments.push(CommentThread {
-                    id: cid.clone(),
-                    page_id,
+                self.open_comment_popover = None;
+                self.pending_comment = Some(PendingComment {
                     anchor,
-                    resolved: false,
-                    messages: vec![CommentMessage {
-                        author: "user".into(),
-                        text: self.t("comments.new_thread"),
-                        created_at: now_secs(),
-                    }],
+                    text: String::new(),
+                    focus_requested: true,
                 });
-                self.selected_comment_id = Some(cid);
-                self.show_comments = true;
-                self.tool = Tool::Select;
             }
             Tool::Hand => {}
         }

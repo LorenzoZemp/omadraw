@@ -89,6 +89,8 @@
   "comments.reopen": "Genåbn",
   "comments.resolved_badge": "Løst",
   "comments.new_thread": "Ny kommentar",
+  "comments.write_placeholder": "Skriv en kommentar...",
+  "comments.post": "Send",
   "shortcuts.title": "Tastaturgenveje",
   "shortcuts.close": "Luk",
   "shortcuts.section.tools": "Værktøjer",

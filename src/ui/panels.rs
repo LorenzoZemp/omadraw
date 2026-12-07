@@ -5,10 +5,11 @@ use egui::{
 
 use crate::model::geometry::{AlignOp, Axis, ZOrderOp};
 use crate::model::{
-    new_id, CommentMessage, DashStyle, FillStyle, FontFamily, GeoKind, Page, PaletteColor,
-    StrokeSize,
+    new_id, CommentMessage, CommentThread, DashStyle, FillStyle, FontFamily, GeoKind, Page,
+    PaletteColor, StrokeSize,
 };
 use crate::omarchy::ThemeSnapshot;
+use crate::render::{comment_pin_world_pos, ViewportTransform};
 
 use super::shortcuts::{Tool, SHORTCUT_DOCS};
 use super::OmadrawApp;
@@ -615,9 +616,6 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
                             } else {
                                 app.tool = t;
                                 app.show_geo_picker = matches!(t, Tool::Geo(_));
-                                if t == Tool::Comment {
-                                    app.show_comments = true;
-                                }
                             }
                         }
                     }
@@ -1031,10 +1029,12 @@ pub fn show_comments_panel(
 
             if let Some(cid) = select_thread {
                 app.selected_comment_id = Some(cid.clone());
+                app.open_comment_popover = Some(cid.clone());
+                app.popover_reply_focus = true;
                 if let Some(thread) = app.doc.comments.iter().find(|c| c.id == cid) {
                     let anchor = thread.anchor.clone();
                     if let Some(page) = app.doc.active_page_mut() {
-                        let wp = crate::render::comment_pin_world_pos(page, &anchor);
+                        let wp = comment_pin_world_pos(page, &anchor);
                         page.camera.x = wp[0];
                         page.camera.y = wp[1];
                     }
@@ -1074,6 +1074,285 @@ pub fn show_comments_panel(
                 }
             }
         });
+}
+
+pub fn show_comment_popovers(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    snap: &ThemeSnapshot,
+    vp: ViewportTransform,
+) {
+    if app.pending_comment.is_some() {
+        show_pending_comment_popover(app, ctx, snap, vp);
+    } else if app.open_comment_popover.is_some() {
+        show_open_comment_popover(app, ctx, snap, vp);
+    }
+}
+
+fn clamp_popover_pos(pin_screen: Pos2, card_size: Vec2, bounds: Rect) -> Pos2 {
+    let margin = 12.0;
+    let mut x = pin_screen.x + 18.0;
+    if x + card_size.x > bounds.right() - margin {
+        x = pin_screen.x - card_size.x - 18.0;
+    }
+    x = x.clamp(
+        bounds.left() + margin,
+        (bounds.right() - card_size.x - margin).max(bounds.left() + margin),
+    );
+    let y = (pin_screen.y - 14.0).clamp(
+        bounds.top() + margin,
+        (bounds.bottom() - card_size.y - margin).max(bounds.top() + margin),
+    );
+    Pos2::new(x, y)
+}
+
+fn show_pending_comment_popover(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    snap: &ThemeSnapshot,
+    vp: ViewportTransform,
+) {
+    let Some(mut pc) = app.pending_comment.take() else {
+        return;
+    };
+    let Some(page) = app.doc.active_page() else {
+        return;
+    };
+    let wp = comment_pin_world_pos(page, &pc.anchor);
+    let pin_screen = vp.world_to_screen(wp);
+    let pos = clamp_popover_pos(pin_screen, Vec2::new(268.0, 122.0), vp.canvas_rect);
+
+    let placeholder = app.t("comments.write_placeholder");
+    let cancel_label = app.t("quit.cancel");
+    let post_label = app.t("comments.post");
+    let mut submit = false;
+    let mut cancel = false;
+
+    egui::Area::new(Id::new("omadraw_pending_comment_popover"))
+        .fixed_pos(pos)
+        .fade_in(false)
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            panel_frame(snap).show(ui, |ui| {
+                ui.set_width(248.0);
+                let edit_resp = ui.add(
+                    TextEdit::multiline(&mut pc.text)
+                        .desired_rows(2)
+                        .desired_width(244.0)
+                        .hint_text(placeholder),
+                );
+                if pc.focus_requested {
+                    edit_resp.request_focus();
+                    pc.focus_requested = false;
+                } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                } else if ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                    && (edit_resp.has_focus() || edit_resp.lost_focus())
+                {
+                    submit = true;
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let post_btn =
+                            Button::new(RichText::new(&post_label).color(snap.accent_foreground()))
+                                .fill(snap.accent())
+                                .corner_radius(chip_radius(snap));
+                        if ui.add(post_btn).clicked() {
+                            submit = true;
+                        }
+                        if style_chip(ui, snap, &cancel_label, false).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        });
+
+    if cancel {
+        return;
+    }
+    if submit {
+        let trimmed = pc.text.trim().to_string();
+        if !trimmed.is_empty() {
+            app.history.record(&app.doc);
+            let cid = new_id("comment");
+            let page_id = app.doc.active_page_id.clone();
+            app.doc.comments.push(CommentThread {
+                id: cid.clone(),
+                page_id,
+                anchor: pc.anchor,
+                resolved: false,
+                messages: vec![CommentMessage {
+                    author: "user".into(),
+                    text: trimmed,
+                    created_at: super::now_secs(),
+                }],
+            });
+            app.selected_comment_id = Some(cid.clone());
+            app.open_comment_popover = Some(cid);
+            app.popover_reply_focus = false;
+            app.tool = Tool::Select;
+        }
+        return;
+    }
+
+    app.pending_comment = Some(pc);
+}
+
+fn show_open_comment_popover(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    snap: &ThemeSnapshot,
+    vp: ViewportTransform,
+) {
+    let Some(cid) = app.open_comment_popover.clone() else {
+        return;
+    };
+    let page_id = app.doc.active_page_id.clone();
+    let Some((pin_idx, anchor, resolved, messages)) = app
+        .doc
+        .comments
+        .iter()
+        .filter(|c| c.page_id == page_id)
+        .enumerate()
+        .find(|(_, c)| c.id == cid)
+        .map(|(i, c)| (i + 1, c.anchor.clone(), c.resolved, c.messages.clone()))
+    else {
+        app.open_comment_popover = None;
+        return;
+    };
+    let Some(page) = app.doc.active_page() else {
+        return;
+    };
+    let wp = comment_pin_world_pos(page, &anchor);
+    let pin_screen = vp.world_to_screen(wp);
+    let pos = clamp_popover_pos(pin_screen, Vec2::new(288.0, 210.0), vp.canvas_rect);
+
+    let mut close_popover = false;
+    let mut toggle_resolve = false;
+    let mut delete_thread = false;
+    let mut send_reply = false;
+    let resolved_badge = app.t("comments.resolved_badge");
+    let resolve_lbl = app.t(if resolved {
+        "comments.reopen"
+    } else {
+        "comments.resolve"
+    });
+    let delete_lbl = app.t("edit.delete");
+    let reply_placeholder = app.t("comments.reply_placeholder");
+    let send_lbl = app.t("comments.send");
+
+    egui::Area::new(Id::new("omadraw_thread_popover"))
+        .fixed_pos(pos)
+        .fade_in(false)
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            panel_frame(snap).show(ui, |ui| {
+                ui.set_width(268.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("#{pin_idx}"))
+                            .strong()
+                            .color(snap.accent()),
+                    );
+                    if resolved {
+                        ui.label(
+                            RichText::new(&resolved_badge)
+                                .size(11.0)
+                                .color(snap.muted()),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            close_popover = true;
+                        }
+                        if ui.small_button(&delete_lbl).clicked() {
+                            delete_thread = true;
+                        }
+                        if ui.small_button(&resolve_lbl).clicked() {
+                            toggle_resolve = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for msg in &messages {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    msg.author,
+                                    app.display_str(&msg.text)
+                                ))
+                                .size(12.5),
+                            );
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let reply_resp = ui.add(
+                        TextEdit::singleline(&mut app.comment_draft)
+                            .hint_text(&reply_placeholder)
+                            .desired_width(196.0),
+                    );
+                    if app.popover_reply_focus {
+                        reply_resp.request_focus();
+                        app.popover_reply_focus = false;
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_popover = true;
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                        && (reply_resp.has_focus() || reply_resp.lost_focus())
+                    {
+                        send_reply = true;
+                    }
+                    let send_btn =
+                        Button::new(RichText::new(&send_lbl).color(snap.accent_foreground()))
+                            .fill(snap.accent())
+                            .corner_radius(chip_radius(snap));
+                    if ui.add(send_btn).clicked() {
+                        send_reply = true;
+                    }
+                });
+            });
+        });
+
+    if delete_thread {
+        app.history.record(&app.doc);
+        app.doc.comments.retain(|c| c.id != cid);
+        app.open_comment_popover = None;
+        if app.selected_comment_id.as_deref() == Some(cid.as_str()) {
+            app.selected_comment_id = None;
+        }
+        return;
+    }
+    if toggle_resolve {
+        app.history.record(&app.doc);
+        if let Some(t) = app.doc.comments.iter_mut().find(|c| c.id == cid) {
+            t.resolved = !t.resolved;
+        }
+    }
+    if send_reply && !app.comment_draft.trim().is_empty() {
+        let text = app.comment_draft.trim().to_string();
+        app.comment_draft.clear();
+        app.history.record(&app.doc);
+        if let Some(t) = app.doc.comments.iter_mut().find(|c| c.id == cid) {
+            t.messages.push(CommentMessage {
+                author: "user".into(),
+                text,
+                created_at: super::now_secs(),
+            });
+        }
+        app.popover_reply_focus = true;
+    }
+    if close_popover {
+        app.open_comment_popover = None;
+    }
 }
 
 pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot) {

@@ -73,7 +73,7 @@ fn offscreen_ui_renders_dark_light_danish_arabic_and_overlays() {
 
     // Dark Arabic RTL + Comments drawer
     let (_d3, mut app3) = make_app(dark_toml, "ar");
-    let img_ar = render_window_png(&mut app3, 960, 640, &["C".into()]);
+    let img_ar = render_window_png(&mut app3, 960, 640, &["C".into(), "comments".into()]);
     assert!(app3.show_comments);
     assert_eq!(app3.tool, Tool::Comment);
     assert!(app3.translator.is_rtl());
@@ -473,4 +473,225 @@ fn tldraw_scroll_pan_zoom_drag_double_click_and_arrow_handles() {
         }
         _ => panic!(),
     }
+}
+
+#[test]
+fn instant_comment_composer_and_thread_popover() {
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+    }
+    let initial_comments = app.doc.comments.len();
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    let center = egui::pos2(640.0, 400.0);
+    for _ in 0..2 {
+        step_ui(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(center)],
+        );
+    }
+
+    // Press C -> Comment tool (drawer stays closed)
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.tool, Tool::Comment);
+    assert!(!app.show_comments);
+
+    // Click empty canvas -> opens instant composer without creating a placeholder thread
+    let pin_screen = egui::pos2(680.0, 360.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(pin_screen),
+            egui::Event::PointerButton {
+                pos: pin_screen,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: pin_screen,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.pending_comment.is_some());
+    assert_eq!(app.doc.comments.len(), initial_comments);
+
+    // Type immediately into focused composer and press Enter -> commits real comment
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Text("Check alignment".into())],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.pending_comment.is_none());
+    assert_eq!(app.doc.comments.len(), initial_comments + 1);
+    let created = app.doc.comments.last().unwrap().clone();
+    assert_eq!(created.messages[0].text, "Check alignment");
+    assert_eq!(
+        app.open_comment_popover.as_deref(),
+        Some(created.id.as_str())
+    );
+    assert_eq!(app.tool, Tool::Select);
+
+    // Clicking with Comment tool then pressing Escape discards cleanly (0 ghost threads)
+    app.tool = Tool::Comment;
+    let ghost_pt = egui::pos2(500.0, 300.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(ghost_pt),
+            egui::Event::PointerButton {
+                pos: ghost_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: ghost_pt,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.pending_comment.is_some());
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.pending_comment.is_none());
+    assert_eq!(app.doc.comments.len(), initial_comments + 1);
+
+    // Close popover, then in Select tool click existing pin -> opens popover & auto-focuses reply
+    app.tool = Tool::Select;
+    app.open_comment_popover = None;
+    let page_snap = app.doc.active_page().unwrap().clone();
+    let wp = omadraw::render::comment_pin_world_pos(&page_snap, &created.anchor);
+    let vp = omadraw::render::ViewportTransform::new(app.last_canvas_rect, page_snap.camera);
+    let existing_pin_pos = vp.world_to_screen(wp);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(existing_pin_pos),
+            egui::Event::PointerButton {
+                pos: existing_pin_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: existing_pin_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.open_comment_popover.as_deref(),
+        Some(created.id.as_str())
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Text("Looks good".into())],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let updated = app
+        .doc
+        .comments
+        .iter()
+        .find(|c| c.id == created.id)
+        .unwrap();
+    assert_eq!(updated.messages.len(), 2);
+    assert_eq!(updated.messages[1].text, "Looks good");
 }

@@ -89,6 +89,8 @@
   "comments.reopen": "Reopen",
   "comments.resolved_badge": "Resolved",
   "comments.new_thread": "New comment",
+  "comments.write_placeholder": "Add a comment...",
+  "comments.post": "Post",
   "shortcuts.title": "Keyboard Shortcuts",
   "shortcuts.close": "Close",
   "shortcuts.section.tools": "Tools",

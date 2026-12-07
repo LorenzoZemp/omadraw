@@ -311,6 +311,14 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
             app.show_shortcuts = false;
             return;
         }
+        if app.pending_comment.is_some() {
+            app.pending_comment = None;
+            return;
+        }
+        if app.open_comment_popover.is_some() {
+            app.open_comment_popover = None;
+            return;
+        }
         if app.editing_shape_id.is_some() {
             app.commit_inline_edit();
             return;
@@ -525,12 +533,7 @@ fn apply_single_key(app: &mut OmadrawApp, ch: char) {
             app.tool = Tool::Geo(GeoKind::Ellipse);
         }
         'f' => app.tool = Tool::Frame,
-        'c' => {
-            app.show_comments = !app.show_comments;
-            if app.show_comments {
-                app.tool = Tool::Comment;
-            }
-        }
+        'c' => app.tool = Tool::Comment,
         'g' => app.show_grid = !app.show_grid,
         'm' => app.show_minimap = !app.show_minimap,
         '?' => app.show_shortcuts = !app.show_shortcuts,
@@ -549,10 +552,17 @@ pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
                 app.pending_close_confirm = false;
             } else if app.show_shortcuts {
                 app.show_shortcuts = false;
+            } else if app.pending_comment.is_some() {
+                app.pending_comment = None;
+            } else if app.open_comment_popover.is_some() {
+                app.open_comment_popover = None;
             } else {
                 app.selected_ids.clear();
                 app.tool = Tool::Select;
             }
+        }
+        "comments" | "shift+c" => {
+            app.show_comments = !app.show_comments;
         }
         "q" => {
             if app.history.is_dirty(&app.doc) {
