@@ -110,7 +110,7 @@ pub const SHORTCUT_DOCS: &[ShortcutDoc] = &[
     ShortcutDoc {
         section_key: "shortcuts.section.canvas",
         action_key: "view.zoom_in",
-        keys: "+ / =",
+        keys: "+ / = / Ctrl+Scroll",
     },
     ShortcutDoc {
         section_key: "shortcuts.section.canvas",

@@ -12,10 +12,11 @@ use image::RgbaImage;
 use crate::agent::server::AgentServerHandle;
 use crate::agent::{SharedBoard, SharedUiSnapshot};
 use crate::model::geometry::{
-    align_shapes, compute_snap_guides, distribute_shapes, group_shapes, hit_test_page,
-    page_content_bounds, recompute_bound_arrows, reparent_shapes, rotate_point_around,
-    shape_local_bounds, shape_world_bounds, shape_world_origin, shapes_in_marquee, ungroup_shapes,
-    Aabb, AlignOp, Axis, SnapGuide,
+    align_shapes, arrow_curve_control, compute_snap_guides, distribute_shapes, eval_quad_bezier,
+    group_shapes, hit_test_page, hit_test_shape, page_content_bounds, recompute_bound_arrows,
+    reparent_shapes, rotate_point_around, shape_local_bounds, shape_world_bounds,
+    shape_world_origin, shapes_in_marquee, ungroup_shapes, Aabb, AlignOp, Axis, SnapGuide,
+    ZOrderOp,
 };
 use crate::model::{
     new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, CommentMessage,
@@ -48,27 +49,54 @@ pub enum ResizeHandle {
     Left,
 }
 
+pub type ResizeShapeSnapshot = (String, Shape, [f32; 2]);
+pub type ResizeHandleHit = (ResizeHandle, Aabb, Vec<ResizeShapeSnapshot>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowHandle {
+    Start,
+    End,
+    Bend,
+}
+
 pub enum DragInteraction {
     Pan {
         start_screen: Pos2,
         start_cam: [f32; 2],
     },
     Move {
+        start_screen: Pos2,
         start_world: [f32; 2],
+        moved: bool,
+        undo_recorded: bool,
         initial_origins: HashMap<String, [f32; 2]>,
         initial_bounds: Aabb,
+        collapse_to_id: Option<String>,
+        shift_toggle_id: Option<String>,
     },
     Resize {
         handle: ResizeHandle,
-        shape_id: String,
+        start_screen: Pos2,
+        moved: bool,
+        undo_recorded: bool,
         initial_bounds: Aabb,
-        initial_shape: Shape,
+        initial_shapes: Vec<(String, Shape, [f32; 2])>,
     },
     Rotate {
         shape_id: String,
         center: [f32; 2],
         start_angle: f32,
         initial_rotation: f32,
+        start_screen: Pos2,
+        moved: bool,
+        undo_recorded: bool,
+    },
+    EditArrowHandle {
+        arrow_id: String,
+        handle: ArrowHandle,
+        start_screen: Pos2,
+        moved: bool,
+        undo_recorded: bool,
     },
     Marquee {
         start_world: [f32; 2],
@@ -1004,17 +1032,25 @@ impl OmadrawApp {
             return;
         };
         self.editing_shape_id = None;
-        let current_text = self
+        let current_shape = self
             .doc
             .active_page()
             .and_then(|p| p.shape(&ed.shape_id))
-            .map(shape_text_value)
-            .unwrap_or_default();
-        if current_text != ed.text {
-            self.history.record(&self.doc);
-            if let Some(page) = self.doc.active_page_mut() {
-                if let Some(shape) = page.shape_mut(&ed.shape_id) {
-                    set_shape_text(shape, ed.text);
+            .cloned();
+        if let Some(shape) = current_shape {
+            if matches!(shape.kind, ShapeKind::Text { .. }) && ed.text.trim().is_empty() {
+                if let Some(page) = self.doc.active_page_mut() {
+                    page.shapes.retain(|s| s.id != ed.shape_id);
+                }
+                self.selected_ids.remove(&ed.shape_id);
+                return;
+            }
+            if shape_text_value(&shape) != ed.text {
+                self.history.record(&self.doc);
+                if let Some(page) = self.doc.active_page_mut() {
+                    if let Some(target) = page.shape_mut(&ed.shape_id) {
+                        set_shape_text(target, ed.text);
+                    }
                 }
             }
         }
@@ -1161,7 +1197,8 @@ impl OmadrawApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 self.last_canvas_rect = rect;
-                let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                let response =
+                    ui.interact(rect, Id::new("omadraw_canvas"), Sense::click_and_drag());
 
                 let active_cam = self.doc.active_page().map(|p| p.camera).unwrap_or_default();
                 let vp = ViewportTransform::new(rect, active_cam);
@@ -1241,6 +1278,7 @@ impl OmadrawApp {
         let area_id = Id::new("omadraw_inline_text_editor");
         egui::Area::new(area_id)
             .fixed_pos(ed.screen_rect.min)
+            .fade_in(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let frame = egui::Frame::NONE
@@ -1259,8 +1297,7 @@ impl OmadrawApp {
                     if ed.focus_requested {
                         resp.request_focus();
                         ed.focus_requested = false;
-                    }
-                    if resp.lost_focus() {
+                    } else if resp.lost_focus() {
                         commit = true;
                     }
                     if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
@@ -1280,10 +1317,12 @@ impl OmadrawApp {
         response: &egui::Response,
         vp: ViewportTransform,
     ) {
+        let canvas_hovered = response.hovered() || response.contains_pointer();
+
         // Hover pointer tracking
         if let Some(pos) = ctx.pointer_hover_pos() {
             self.last_pointer_world = vp.screen_to_world(pos);
-            if self.interaction.is_none() && response.hovered() {
+            if self.interaction.is_none() && canvas_hovered {
                 let tol = 6.0 / vp.camera.zoom.max(0.2);
                 self.hovered_shape_id = self
                     .doc
@@ -1291,19 +1330,25 @@ impl OmadrawApp {
                     .and_then(|p| hit_test_page(p, self.last_pointer_world, tol))
                     .map(|s| s.id.clone());
             }
+        } else if self.interaction.is_none() {
+            self.hovered_shape_id = None;
         }
 
-        // Scroll zoom & pinch zoom
-        if response.hovered() {
-            let (scroll_delta, zoom_delta) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
-            let zoom_factor = if (zoom_delta - 1.0).abs() > 0.001 {
-                Some(zoom_delta)
-            } else if scroll_delta.y.abs() > 0.5 {
-                Some((1.0 + scroll_delta.y * 0.002).clamp(0.75, 1.35))
-            } else {
-                None
-            };
-            if let Some(factor) = zoom_factor {
+        // Exact tldraw wheel & trackpad gestures:
+        // - Pinch or Ctrl/Cmd + scroll => zoom anchored at cursor
+        // - Shift + scroll => horizontal pan
+        // - Plain scroll / two-finger trackpad scroll => pan
+        if canvas_hovered {
+            let (scroll_delta, zoom_delta, modifiers) =
+                ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
+            let pinch_zoom = (zoom_delta - 1.0).abs() > 0.001;
+            let ctrl_wheel = (modifiers.ctrl || modifiers.command) && scroll_delta.y.abs() > 0.01;
+            if pinch_zoom || ctrl_wheel {
+                let factor = if pinch_zoom {
+                    zoom_delta
+                } else {
+                    (1.0 + scroll_delta.y * 0.0025).clamp(0.7, 1.4)
+                };
                 let anchor_screen = ctx.pointer_hover_pos().unwrap_or(vp.canvas_rect.center());
                 let before_world = vp.screen_to_world(anchor_screen);
                 if let Some(page) = self.doc.active_page_mut() {
@@ -1313,12 +1358,58 @@ impl OmadrawApp {
                     page.camera.x += before_world[0] - after_world[0];
                     page.camera.y += before_world[1] - after_world[1];
                 }
+            } else if scroll_delta.x.abs() > 0.01 || scroll_delta.y.abs() > 0.01 {
+                if let Some(page) = self.doc.active_page_mut() {
+                    let zoom = page.camera.zoom.max(0.05);
+                    if modifiers.shift {
+                        let dx = if scroll_delta.x.abs() > 0.1 {
+                            scroll_delta.x
+                        } else {
+                            scroll_delta.y
+                        };
+                        page.camera.x -= dx / zoom;
+                    } else {
+                        page.camera.x -= scroll_delta.x / zoom;
+                        page.camera.y -= scroll_delta.y / zoom;
+                    }
+                }
             }
         }
 
-        // Double click to edit inline text
-        if response.double_clicked() {
+        // Right-click context menu (auto-select hovered shape if unselected)
+        if response.secondary_clicked() {
+            self.commit_inline_edit();
             if let Some(pos) = response.interact_pointer_pos() {
+                let world = vp.screen_to_world(pos);
+                let tol = 6.0 / vp.camera.zoom.max(0.2);
+                if let Some(hit_id) = self
+                    .doc
+                    .active_page()
+                    .and_then(|p| hit_test_page(p, world, tol))
+                    .map(|s| s.id.clone())
+                {
+                    if !self.selected_ids.contains(&hit_id) {
+                        self.selected_ids.clear();
+                        self.selected_ids.insert(hit_id);
+                    }
+                }
+            }
+        }
+        response.context_menu(|ui| {
+            self.show_canvas_context_menu(ui);
+        });
+
+        // Double click: edit clicked shape, or create & focus Text on empty canvas
+        let double_clicked = response.double_clicked_by(PointerButton::Primary)
+            || (canvas_hovered
+                && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)));
+        if double_clicked {
+            self.interaction = None;
+            if let Some(pos) = response
+                .interact_pointer_pos()
+                .or_else(|| ctx.pointer_interact_pos())
+                .or_else(|| ctx.pointer_hover_pos())
+            {
                 let world = vp.screen_to_world(pos);
                 let tol = 6.0 / vp.camera.zoom.max(0.2);
                 if let Some(sid) = self
@@ -1331,58 +1422,208 @@ impl OmadrawApp {
                     self.selected_ids.insert(sid.clone());
                     self.begin_inline_edit(&sid, vp);
                     return;
+                } else if self.tool == Tool::Select {
+                    self.create_text_shape_and_edit(world, vp);
+                    return;
                 }
             }
         }
 
-        // Cursor icon
-        if self.space_panning || self.tool == Tool::Hand {
-            ctx.set_cursor_icon(CursorIcon::Grab);
-        } else if self.tool != Tool::Select {
-            ctx.set_cursor_icon(CursorIcon::Crosshair);
-        }
+        // Dynamic hover & drag cursor icons
+        self.update_cursor_icon(ctx, canvas_hovered, vp);
 
-        // Start drag / click
-        let middle_down = ctx.input(|i| i.pointer.button_pressed(PointerButton::Middle));
-        let primary_down = response.drag_started_by(PointerButton::Primary)
-            || (response.clicked_by(PointerButton::Primary) && self.interaction.is_none());
+        let (
+            primary_pressed,
+            primary_down,
+            primary_released,
+            middle_pressed,
+            middle_down,
+            middle_released,
+        ) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.pointer.button_down(PointerButton::Primary),
+                i.pointer.button_released(PointerButton::Primary),
+                i.pointer.button_pressed(PointerButton::Middle),
+                i.pointer.button_down(PointerButton::Middle),
+                i.pointer.button_released(PointerButton::Middle),
+            )
+        });
 
-        if middle_down && response.hovered() {
-            if let Some(pos) = ctx.pointer_interact_pos() {
+        if middle_pressed && canvas_hovered {
+            if let Some(pos) = ctx
+                .pointer_interact_pos()
+                .or_else(|| ctx.pointer_hover_pos())
+            {
                 let cam = self.doc.active_page().map(|p| p.camera).unwrap_or_default();
                 self.interaction = Some(DragInteraction::Pan {
                     start_screen: pos,
                     start_cam: [cam.x, cam.y],
                 });
             }
-        } else if response.drag_started_by(PointerButton::Primary) {
-            if let Some(pos) = ctx.pointer_interact_pos() {
+        } else if primary_pressed && canvas_hovered && self.interaction.is_none() {
+            if let Some(pos) = ctx
+                .pointer_interact_pos()
+                .or_else(|| ctx.pointer_hover_pos())
+            {
                 self.commit_inline_edit();
-                self.start_primary_drag(ctx, vp, pos);
-            }
-        } else if primary_down && !response.dragged() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                self.commit_inline_edit();
-                self.handle_primary_click(ctx, vp, pos);
+                self.start_primary_press(ctx, vp, pos);
             }
         }
 
-        // Continue active drag
-        if response.dragged() || ctx.input(|i| i.pointer.button_down(PointerButton::Middle)) {
-            if let Some(pos) = ctx.pointer_interact_pos() {
+        if (primary_down || middle_down) && self.interaction.is_some() {
+            if let Some(pos) = ctx
+                .pointer_interact_pos()
+                .or_else(|| ctx.pointer_hover_pos())
+            {
                 self.update_interaction(ctx, vp, pos);
             }
         }
 
-        // Finish active drag
-        if response.drag_stopped()
-            || ctx.input(|i| i.pointer.button_released(PointerButton::Middle))
-        {
+        if (primary_released || middle_released) && self.interaction.is_some() {
             self.finish_interaction(vp);
         }
     }
 
-    fn start_primary_drag(&mut self, ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
+    fn show_canvas_context_menu(&mut self, ui: &mut egui::Ui) {
+        let has_sel = !self.selected_ids.is_empty();
+        let multi = self.selected_ids.len() >= 2;
+        let can_ungroup = self.doc.active_page().is_some_and(|p| {
+            self.selected_ids.iter().any(|id| {
+                p.shape(id)
+                    .is_some_and(|s| matches!(s.kind, ShapeKind::Group))
+            })
+        });
+        if has_sel {
+            if ui.button(self.t("edit.copy")).clicked() {
+                self.copy_selected_shapes();
+                ui.close_menu();
+            }
+            if ui.button(self.t("edit.cut")).clicked() {
+                self.copy_selected_shapes();
+                self.delete_selected();
+                ui.close_menu();
+            }
+            if ui.button(self.t("edit.duplicate")).clicked() {
+                self.duplicate_selected();
+                ui.close_menu();
+            }
+            ui.separator();
+            if multi && ui.button(self.t("edit.group")).clicked() {
+                self.group_selected();
+                ui.close_menu();
+            }
+            if can_ungroup && ui.button(self.t("edit.ungroup")).clicked() {
+                self.ungroup_selected();
+                ui.close_menu();
+            }
+            if ui.button(self.t("edit.bring_to_front")).clicked() {
+                self.apply_z_order(ZOrderOp::Front);
+                ui.close_menu();
+            }
+            if ui.button(self.t("edit.send_to_back")).clicked() {
+                self.apply_z_order(ZOrderOp::Back);
+                ui.close_menu();
+            }
+            if ui.button(self.t("edit.lock")).clicked() {
+                self.toggle_lock_selected();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button(self.t("edit.delete")).clicked() {
+                self.delete_selected();
+                ui.close_menu();
+            }
+        } else {
+            if ui.button(self.t("edit.paste")).clicked() {
+                self.paste_from_clipboard();
+                ui.close_menu();
+            }
+            if ui.button(self.t("edit.select_all")).clicked() {
+                if let Some(page) = self.doc.active_page() {
+                    self.selected_ids = page.shapes.iter().map(|s| s.id.clone()).collect();
+                }
+                ui.close_menu();
+            }
+            if ui.button(self.t("view.zoom_to_fit")).clicked() {
+                self.zoom_to_fit();
+                ui.close_menu();
+            }
+        }
+    }
+
+    fn update_cursor_icon(&self, ctx: &egui::Context, canvas_hovered: bool, vp: ViewportTransform) {
+        if matches!(self.interaction, Some(DragInteraction::Pan { .. })) {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            return;
+        }
+        if matches!(
+            self.interaction,
+            Some(DragInteraction::EditArrowHandle { .. })
+        ) {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            return;
+        }
+        if !canvas_hovered {
+            return;
+        }
+        if self.space_panning || self.tool == Tool::Hand {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+            return;
+        }
+        if self.tool != Tool::Select {
+            ctx.set_cursor_icon(CursorIcon::Crosshair);
+            return;
+        }
+        if let Some(pos) = ctx.pointer_hover_pos() {
+            if self.hit_test_arrow_handles(vp, pos).is_some()
+                || self.hit_test_rotation_handle(vp, pos).is_some()
+            {
+                ctx.set_cursor_icon(CursorIcon::Grab);
+                return;
+            }
+            if let Some((handle, _, _)) = self.hit_test_selection_handles(vp, pos) {
+                let icon = match handle {
+                    ResizeHandle::TopLeft | ResizeHandle::BottomRight => CursorIcon::ResizeNwSe,
+                    ResizeHandle::TopRight | ResizeHandle::BottomLeft => CursorIcon::ResizeNeSw,
+                    ResizeHandle::Top | ResizeHandle::Bottom => CursorIcon::ResizeVertical,
+                    ResizeHandle::Left | ResizeHandle::Right => CursorIcon::ResizeHorizontal,
+                };
+                ctx.set_cursor_icon(icon);
+                return;
+            }
+            if self.hovered_shape_id.is_some() {
+                ctx.set_cursor_icon(CursorIcon::Move);
+            }
+        }
+    }
+
+    fn create_text_shape_and_edit(&mut self, world: [f32; 2], vp: ViewportTransform) {
+        self.history.record(&self.doc);
+        let id = new_id("text");
+        let mut s = Shape::new(
+            id.clone(),
+            world[0],
+            world[1],
+            ShapeKind::Text {
+                text: String::new(),
+                w: 220.0,
+                auto_size: true,
+                align: TextAlign::Start,
+            },
+        );
+        s.style = self.current_style;
+        if let Some(page) = self.doc.active_page_mut() {
+            s.z_index = page.next_z_index();
+            page.shapes.push(s);
+        }
+        self.selected_ids.clear();
+        self.selected_ids.insert(id.clone());
+        self.tool = Tool::Select;
+        self.begin_inline_edit(&id, vp);
+    }
+
+    fn start_primary_press(&mut self, ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
         let world = vp.screen_to_world(pos);
         if self.space_panning || self.tool == Tool::Hand {
             let cam = self.doc.active_page().map(|p| p.camera).unwrap_or_default();
@@ -1395,18 +1636,29 @@ impl OmadrawApp {
 
         match self.tool {
             Tool::Select => {
-                // 1. Check rotation or resize handles on current selection
-                if let Some((handle, shape_id, initial_bounds, initial_shape)) =
+                // 1. Selected arrow handles (start / bend / end)
+                if let Some((arrow_id, handle)) = self.hit_test_arrow_handles(vp, pos) {
+                    self.interaction = Some(DragInteraction::EditArrowHandle {
+                        arrow_id,
+                        handle,
+                        start_screen: pos,
+                        moved: false,
+                        undo_recorded: false,
+                    });
+                    return;
+                }
+
+                // 2. Selection box resize or rotation handles
+                if let Some((handle, initial_bounds, initial_shapes)) =
                     self.hit_test_selection_handles(vp, pos)
                 {
-                    if initial_shape.is_locked {
-                        return;
-                    }
                     self.interaction = Some(DragInteraction::Resize {
                         handle,
-                        shape_id,
+                        start_screen: pos,
+                        moved: false,
+                        undo_recorded: false,
                         initial_bounds,
-                        initial_shape,
+                        initial_shapes,
                     });
                     return;
                 }
@@ -1419,11 +1671,14 @@ impl OmadrawApp {
                         center,
                         start_angle,
                         initial_rotation,
+                        start_screen: pos,
+                        moved: false,
+                        undo_recorded: false,
                     });
                     return;
                 }
 
-                // 2. Hit test shapes
+                // 3. Hit test shapes (zero-lag select & immediate move readiness)
                 let tol = 6.0 / vp.camera.zoom.max(0.2);
                 let hit_id = self
                     .doc
@@ -1433,12 +1688,17 @@ impl OmadrawApp {
                 let shift = ctx.input(|i| i.modifiers.shift);
 
                 if let Some(id) = hit_id {
-                    if !self.selected_ids.contains(&id) {
-                        if !shift {
-                            self.selected_ids.clear();
-                        }
-                        self.selected_ids.insert(id);
+                    let mut collapse_to_id = None;
+                    let mut shift_toggle_id = None;
+                    if shift {
+                        shift_toggle_id = Some(id.clone());
+                    } else if !self.selected_ids.contains(&id) {
+                        self.selected_ids.clear();
+                        self.selected_ids.insert(id.clone());
+                    } else if self.selected_ids.len() > 1 {
+                        collapse_to_id = Some(id.clone());
                     }
+
                     if let Some(page) = self.doc.active_page() {
                         let mut initial_origins = HashMap::new();
                         let mut combined: Option<Aabb> = None;
@@ -1454,14 +1714,17 @@ impl OmadrawApp {
                                 }
                             }
                         }
-                        if let Some(initial_bounds) = combined {
-                            self.history.record(&self.doc);
-                            self.interaction = Some(DragInteraction::Move {
-                                start_world: world,
-                                initial_origins,
-                                initial_bounds,
-                            });
-                        }
+                        self.interaction = Some(DragInteraction::Move {
+                            start_screen: pos,
+                            start_world: world,
+                            moved: false,
+                            undo_recorded: false,
+                            initial_origins,
+                            initial_bounds: combined
+                                .unwrap_or_else(|| Aabb::from_xywh(world[0], world[1], 1.0, 1.0)),
+                            collapse_to_id,
+                            shift_toggle_id,
+                        });
                     }
                 } else {
                     if !shift {
@@ -1490,7 +1753,7 @@ impl OmadrawApp {
                 });
             }
             Tool::Arrow => {
-                let start_binding = self.find_binding_target(world, vp);
+                let start_binding = self.find_binding_target(world, vp, None);
                 self.interaction = Some(DragInteraction::CreateArrow {
                     start_world: world,
                     current_world: world,
@@ -1510,76 +1773,8 @@ impl OmadrawApp {
                     tool: self.tool,
                 });
             }
-            Tool::Comment | Tool::Hand => {}
-        }
-    }
-
-    fn handle_primary_click(&mut self, ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
-        let world = vp.screen_to_world(pos);
-        if self.space_panning || self.tool == Tool::Hand {
-            return;
-        }
-        let tol = 6.0 / vp.camera.zoom.max(0.2);
-
-        match self.tool {
-            Tool::Select => {
-                let hit_id = self
-                    .doc
-                    .active_page()
-                    .and_then(|p| hit_test_page(p, world, tol))
-                    .map(|s| s.id.clone());
-                let shift = ctx.input(|i| i.modifiers.shift);
-                if let Some(id) = hit_id {
-                    if shift {
-                        if !self.selected_ids.remove(&id) {
-                            self.selected_ids.insert(id);
-                        }
-                    } else {
-                        self.selected_ids.clear();
-                        self.selected_ids.insert(id);
-                    }
-                } else if !shift {
-                    self.selected_ids.clear();
-                }
-            }
-            Tool::Geo(geo) => {
-                self.create_default_box_at(world, Tool::Geo(geo));
-                self.tool = Tool::Select;
-            }
-            Tool::Note => {
-                let id = self.create_default_box_at(world, Tool::Note);
-                self.tool = Tool::Select;
-                self.begin_inline_edit(&id, vp);
-            }
-            Tool::Frame => {
-                self.create_default_box_at(world, Tool::Frame);
-                self.tool = Tool::Select;
-            }
-            Tool::Text => {
-                self.history.record(&self.doc);
-                let id = new_id("text");
-                let mut s = Shape::new(
-                    id.clone(),
-                    world[0],
-                    world[1],
-                    ShapeKind::Text {
-                        text: String::new(),
-                        w: 220.0,
-                        auto_size: true,
-                        align: TextAlign::Start,
-                    },
-                );
-                s.style = self.current_style;
-                if let Some(page) = self.doc.active_page_mut() {
-                    s.z_index = page.next_z_index();
-                    page.shapes.push(s);
-                }
-                self.selected_ids.clear();
-                self.selected_ids.insert(id.clone());
-                self.tool = Tool::Select;
-                self.begin_inline_edit(&id, vp);
-            }
             Tool::Comment => {
+                let tol = 6.0 / vp.camera.zoom.max(0.2);
                 let anchor = if let Some(target) = self
                     .doc
                     .active_page()
@@ -1613,7 +1808,7 @@ impl OmadrawApp {
                 self.show_comments = true;
                 self.tool = Tool::Select;
             }
-            _ => {}
+            Tool::Hand => {}
         }
     }
 
@@ -1664,22 +1859,70 @@ impl OmadrawApp {
         id
     }
 
-    fn update_interaction(&mut self, _ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
+    fn update_interaction(&mut self, ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
         let world = vp.screen_to_world(pos);
         let grid_step = if self.snap_to_grid { Some(24.0) } else { None };
         let tol = 14.0 / vp.camera.zoom.max(0.2);
+        let shift = ctx.input(|i| i.modifiers.shift);
 
-        // Pre-resolve binding target outside mutable borrow of `self.interaction`.
-        let hover_bind = if matches!(self.interaction, Some(DragInteraction::CreateArrow { .. })) {
-            self.find_binding_target(world, vp).map(|(id, _)| id)
-        } else {
-            None
+        // Pre-resolve binding target & record lazy undo snapshots before taking &mut self.interaction.
+        let mut need_undo = false;
+        let bind_lookup: Option<(bool, Option<String>)> = match &self.interaction {
+            Some(DragInteraction::CreateArrow { .. }) => Some((true, None)),
+            Some(DragInteraction::EditArrowHandle {
+                arrow_id, handle, ..
+            }) if *handle != ArrowHandle::Bend => Some((true, Some(arrow_id.clone()))),
+            _ => None,
         };
-        if hover_bind.is_some()
-            || matches!(self.interaction, Some(DragInteraction::CreateArrow { .. }))
-        {
-            self.binding_target_id = hover_bind;
+        if let Some((active, excl)) = bind_lookup {
+            if active {
+                self.binding_target_id = self
+                    .find_binding_target(world, vp, excl.as_deref())
+                    .map(|(id, _)| id);
+            }
         }
+
+        let moved_past_threshold = match &self.interaction {
+            Some(DragInteraction::Move {
+                start_screen,
+                undo_recorded,
+                initial_origins,
+                ..
+            }) => {
+                !undo_recorded && !initial_origins.is_empty() && pos.distance(*start_screen) > 2.0
+            }
+            Some(DragInteraction::Resize {
+                start_screen,
+                undo_recorded,
+                ..
+            })
+            | Some(DragInteraction::Rotate {
+                start_screen,
+                undo_recorded,
+                ..
+            })
+            | Some(DragInteraction::EditArrowHandle {
+                start_screen,
+                undo_recorded,
+                ..
+            }) => !undo_recorded && pos.distance(*start_screen) > 2.0,
+            _ => false,
+        };
+        if moved_past_threshold {
+            need_undo = true;
+        }
+        if need_undo {
+            self.history.record(&self.doc);
+        }
+
+        let arrow_end_target = match &self.interaction {
+            Some(DragInteraction::EditArrowHandle {
+                arrow_id, handle, ..
+            }) if *handle != ArrowHandle::Bend => {
+                self.find_binding_target(world, vp, Some(arrow_id))
+            }
+            _ => None,
+        };
 
         let Some(interaction) = &mut self.interaction else {
             return;
@@ -1698,10 +1941,24 @@ impl OmadrawApp {
                 }
             }
             DragInteraction::Move {
+                start_screen,
                 start_world,
+                moved,
+                undo_recorded,
                 initial_origins,
                 initial_bounds,
+                ..
             } => {
+                if pos.distance(*start_screen) <= 2.0 && !*moved {
+                    return;
+                }
+                *moved = true;
+                if need_undo {
+                    *undo_recorded = true;
+                }
+                if initial_origins.is_empty() {
+                    return;
+                }
                 let raw_dx = world[0] - start_world[0];
                 let raw_dy = world[1] - start_world[1];
                 let moved_bounds = Aabb {
@@ -1733,60 +1990,22 @@ impl OmadrawApp {
             }
             DragInteraction::Resize {
                 handle,
-                shape_id,
+                start_screen,
+                moved,
+                undo_recorded,
                 initial_bounds,
-                initial_shape,
+                initial_shapes,
             } => {
-                let mut b = *initial_bounds;
-                match handle {
-                    ResizeHandle::TopLeft => {
-                        b.min_x = world[0].min(b.max_x - 16.0);
-                        b.min_y = world[1].min(b.max_y - 16.0);
-                    }
-                    ResizeHandle::Top => b.min_y = world[1].min(b.max_y - 16.0),
-                    ResizeHandle::TopRight => {
-                        b.max_x = world[0].max(b.min_x + 16.0);
-                        b.min_y = world[1].min(b.max_y - 16.0);
-                    }
-                    ResizeHandle::Right => b.max_x = world[0].max(b.min_x + 16.0),
-                    ResizeHandle::BottomRight => {
-                        b.max_x = world[0].max(b.min_x + 16.0);
-                        b.max_y = world[1].max(b.min_y + 16.0);
-                    }
-                    ResizeHandle::Bottom => b.max_y = world[1].max(b.min_y + 16.0),
-                    ResizeHandle::BottomLeft => {
-                        b.min_x = world[0].min(b.max_x - 16.0);
-                        b.max_y = world[1].max(b.min_y + 16.0);
-                    }
-                    ResizeHandle::Left => b.min_x = world[0].min(b.max_x - 16.0),
+                if pos.distance(*start_screen) <= 2.0 && !*moved {
+                    return;
                 }
+                *moved = true;
+                if need_undo {
+                    *undo_recorded = true;
+                }
+                let b = compute_resized_bounds(*initial_bounds, *handle, world, shift);
                 if let Some(page) = self.doc.active_page_mut() {
-                    let parent_origin = initial_shape
-                        .parent_id
-                        .as_deref()
-                        .and_then(|pid| page.shape(pid))
-                        .map(|p| shape_world_origin(page, p))
-                        .unwrap_or([0.0, 0.0]);
-                    if let Some(s) = page.shape_mut(shape_id) {
-                        s.x = b.min_x - parent_origin[0];
-                        s.y = b.min_y - parent_origin[1];
-                        let nw = b.width();
-                        let nh = b.height();
-                        match &mut s.kind {
-                            ShapeKind::Geo { w, h, .. }
-                            | ShapeKind::Note { w, h, .. }
-                            | ShapeKind::Frame { w, h, .. }
-                            | ShapeKind::Image { w, h, .. } => {
-                                *w = nw;
-                                *h = nh;
-                            }
-                            ShapeKind::Text { w, auto_size, .. } => {
-                                *w = nw;
-                                *auto_size = false;
-                            }
-                            _ => {}
-                        }
-                    }
+                    apply_resize_to_shapes(page, *initial_bounds, b, initial_shapes);
                     recompute_bound_arrows(page);
                 }
             }
@@ -1795,13 +2014,53 @@ impl OmadrawApp {
                 center,
                 start_angle,
                 initial_rotation,
+                start_screen,
+                moved,
+                undo_recorded,
             } => {
+                if pos.distance(*start_screen) <= 2.0 && !*moved {
+                    return;
+                }
+                *moved = true;
+                if need_undo {
+                    *undo_recorded = true;
+                }
                 let cur_angle = (world[1] - center[1]).atan2(world[0] - center[0]);
-                let delta = cur_angle - *start_angle;
+                let mut rot = *initial_rotation + (cur_angle - *start_angle);
+                if shift {
+                    let step = std::f32::consts::PI / 12.0;
+                    rot = (rot / step).round() * step;
+                }
                 if let Some(page) = self.doc.active_page_mut() {
                     if let Some(s) = page.shape_mut(shape_id) {
-                        s.rotation = *initial_rotation + delta;
+                        s.rotation = rot;
                     }
+                    recompute_bound_arrows(page);
+                }
+            }
+            DragInteraction::EditArrowHandle {
+                arrow_id,
+                handle,
+                start_screen,
+                moved,
+                undo_recorded,
+            } => {
+                if pos.distance(*start_screen) <= 2.0 && !*moved {
+                    return;
+                }
+                *moved = true;
+                if need_undo {
+                    *undo_recorded = true;
+                }
+                if let Some(page) = self.doc.active_page_mut() {
+                    apply_arrow_handle_drag(
+                        page,
+                        arrow_id,
+                        *handle,
+                        world,
+                        shift,
+                        arrow_end_target,
+                    );
                     recompute_bound_arrows(page);
                 }
             }
@@ -1824,10 +2083,23 @@ impl OmadrawApp {
                     }
                 }
             }
-            DragInteraction::CreateBox { current_world, .. }
-            | DragInteraction::CreateArrow { current_world, .. }
-            | DragInteraction::CreateLine { current_world, .. } => {
+            DragInteraction::CreateBox { current_world, .. } => {
                 *current_world = world;
+            }
+            DragInteraction::CreateArrow {
+                start_world,
+                current_world,
+                ..
+            }
+            | DragInteraction::CreateLine {
+                start_world,
+                current_world,
+            } => {
+                *current_world = if shift {
+                    snap_point_45_deg(*start_world, world)
+                } else {
+                    world
+                };
             }
             DragInteraction::Draw { points } => {
                 let last = points.last().copied();
@@ -1875,7 +2147,14 @@ impl OmadrawApp {
             } => {
                 let b = Aabb::from_points(&[start_world, current_world]).unwrap();
                 if b.width() < 8.0 && b.height() < 8.0 {
-                    self.create_default_box_at(start_world, tool);
+                    if tool == Tool::Text {
+                        self.create_text_shape_and_edit(start_world, vp);
+                        return;
+                    }
+                    let id = self.create_default_box_at(start_world, tool);
+                    if tool == Tool::Note {
+                        self.begin_inline_edit(&id, vp);
+                    }
                 } else {
                     self.history.record(&self.doc);
                     let id = new_id("shape");
@@ -1930,7 +2209,7 @@ impl OmadrawApp {
                 {
                     return;
                 }
-                let end_binding = self.find_binding_target(current_world, vp);
+                let end_binding = self.find_binding_target(current_world, vp, None);
                 self.history.record(&self.doc);
                 let id = new_id("arrow");
                 let mut arrow = Shape::new(
@@ -2061,9 +2340,25 @@ impl OmadrawApp {
                     self.selected_ids.retain(|id| !hit_ids.contains(id));
                 }
             }
-            DragInteraction::Move { .. } => {
+            DragInteraction::Move {
+                moved,
+                collapse_to_id,
+                shift_toggle_id,
+                ..
+            } => {
+                if !moved {
+                    if let Some(tid) = shift_toggle_id {
+                        if !self.selected_ids.remove(&tid) {
+                            self.selected_ids.insert(tid);
+                        }
+                    } else if let Some(cid) = collapse_to_id {
+                        self.selected_ids.clear();
+                        self.selected_ids.insert(cid);
+                    }
+                    return;
+                }
                 // Auto-reparent non-frame shapes dropped fully inside a frame.
-                let moved: Vec<String> = self.selected_ids.iter().cloned().collect();
+                let moved_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
                 if let Some(page) = self.doc.active_page_mut() {
                     let frames: Vec<(String, Aabb)> = page
                         .shapes
@@ -2071,7 +2366,7 @@ impl OmadrawApp {
                         .filter(|s| matches!(s.kind, ShapeKind::Frame { .. }))
                         .map(|s| (s.id.clone(), shape_world_bounds(page, s)))
                         .collect();
-                    for id in moved {
+                    for id in moved_ids {
                         let Some(s) = page.shape(&id) else {
                             continue;
                         };
@@ -2095,6 +2390,7 @@ impl OmadrawApp {
             DragInteraction::Pan { .. }
             | DragInteraction::Resize { .. }
             | DragInteraction::Rotate { .. }
+            | DragInteraction::EditArrowHandle { .. }
             | DragInteraction::Marquee { .. } => {}
         }
     }
@@ -2196,31 +2492,122 @@ impl OmadrawApp {
         &self,
         world: [f32; 2],
         vp: ViewportTransform,
+        exclude_id: Option<&str>,
     ) -> Option<(String, [f32; 2])> {
         let page = self.doc.active_page()?;
         let tol = 12.0 / vp.camera.zoom.max(0.2);
-        let hit = hit_test_page(page, world, tol)?;
-        if matches!(
-            hit.kind,
-            ShapeKind::Arrow { .. } | ShapeKind::Line { .. } | ShapeKind::Group
-        ) {
+        let mut sorted = page.sorted_shapes();
+        sorted.reverse();
+        let is_eligible = |s: &Shape| {
+            Some(s.id.as_str()) != exclude_id
+                && !matches!(
+                    s.kind,
+                    ShapeKind::Arrow { .. } | ShapeKind::Line { .. } | ShapeKind::Group
+                )
+        };
+        for s in &sorted {
+            if is_eligible(s)
+                && !matches!(s.kind, ShapeKind::Frame { .. })
+                && hit_test_shape(page, s, world, tol)
+            {
+                return Some((s.id.clone(), [0.5, 0.5]));
+            }
+        }
+        for s in &sorted {
+            if is_eligible(s)
+                && matches!(s.kind, ShapeKind::Frame { .. })
+                && hit_test_shape(page, s, world, tol)
+            {
+                return Some((s.id.clone(), [0.5, 0.5]));
+            }
+        }
+        None
+    }
+
+    fn hit_test_arrow_handles(
+        &self,
+        vp: ViewportTransform,
+        pos: Pos2,
+    ) -> Option<(String, ArrowHandle)> {
+        if self.selected_ids.len() != 1 {
             return None;
         }
-        Some((hit.id.clone(), [0.5, 0.5]))
+        let sid = self.selected_ids.iter().next()?;
+        let page = self.doc.active_page()?;
+        let shape = page.shape(sid)?;
+        if shape.is_locked {
+            return None;
+        }
+        let ShapeKind::Arrow {
+            start,
+            end,
+            bend,
+            routing,
+            ..
+        } = &shape.kind
+        else {
+            return None;
+        };
+        let origin = shape_world_origin(page, shape);
+        let p_start = vp.world_to_screen([origin[0] + start[0], origin[1] + start[1]]);
+        let p_end = vp.world_to_screen([origin[0] + end[0], origin[1] + end[1]]);
+        let mid_local = if matches!(routing, ArrowRouting::Curved) && bend.abs() >= 0.5 {
+            let ctrl = arrow_curve_control(*start, *end, *bend);
+            eval_quad_bezier(*start, ctrl, *end, 0.5)
+        } else {
+            [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5]
+        };
+        let p_mid = vp.world_to_screen([origin[0] + mid_local[0], origin[1] + mid_local[1]]);
+
+        for (h, hp) in [
+            (ArrowHandle::End, p_end),
+            (ArrowHandle::Start, p_start),
+            (ArrowHandle::Bend, p_mid),
+        ] {
+            if pos.distance(hp) <= 10.0 {
+                return Some((sid.clone(), h));
+            }
+        }
+        None
     }
 
     fn hit_test_selection_handles(
         &self,
         vp: ViewportTransform,
         pos: Pos2,
-    ) -> Option<(ResizeHandle, String, Aabb, Shape)> {
-        if self.selected_ids.len() != 1 {
+    ) -> Option<ResizeHandleHit> {
+        if self.selected_ids.is_empty() {
             return None;
         }
-        let sid = self.selected_ids.iter().next()?;
         let page = self.doc.active_page()?;
-        let shape = page.shape(sid)?.clone();
-        let bounds = shape_world_bounds(page, &shape);
+        if self.selected_ids.len() == 1 {
+            if let Some(sid) = self.selected_ids.iter().next() {
+                if let Some(s) = page.shape(sid) {
+                    if matches!(s.kind, ShapeKind::Arrow { .. }) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut combined: Option<Aabb> = None;
+        let mut shapes_info = Vec::new();
+        for sid in &self.selected_ids {
+            if let Some(s) = page.shape(sid) {
+                let b = shape_world_bounds(page, s);
+                combined = Some(match combined {
+                    Some(acc) => acc.union(b),
+                    None => b,
+                });
+                if !s.is_locked {
+                    let origin = shape_world_origin(page, s);
+                    shapes_info.push((sid.clone(), s.clone(), origin));
+                }
+            }
+        }
+        if shapes_info.is_empty() {
+            return None;
+        }
+        let bounds = combined?;
         let rect = vp.world_aabb_to_screen(bounds);
         let handles = [
             (ResizeHandle::TopLeft, rect.left_top()),
@@ -2233,8 +2620,8 @@ impl OmadrawApp {
             (ResizeHandle::Left, rect.left_center()),
         ];
         for (h, hp) in handles {
-            if pos.distance(hp) <= 8.0 {
-                return Some((h, sid.clone(), bounds, shape));
+            if pos.distance(hp) <= 9.0 {
+                return Some((h, bounds, shapes_info));
             }
         }
         None
@@ -2251,7 +2638,7 @@ impl OmadrawApp {
         let sid = self.selected_ids.iter().next()?;
         let page = self.doc.active_page()?;
         let shape = page.shape(sid)?;
-        if shape.is_locked {
+        if shape.is_locked || matches!(shape.kind, ShapeKind::Arrow { .. }) {
             return None;
         }
         let bounds = shape_world_bounds(page, shape);
@@ -2265,6 +2652,243 @@ impl OmadrawApp {
             return Some((sid.clone(), center, shape.rotation));
         }
         None
+    }
+}
+
+fn snap_point_45_deg(origin: [f32; 2], pt: [f32; 2]) -> [f32; 2] {
+    let dx = pt[0] - origin[0];
+    let dy = pt[1] - origin[1];
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return pt;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (dy.atan2(dx) / step).round() * step;
+    [origin[0] + angle.cos() * len, origin[1] + angle.sin() * len]
+}
+
+fn compute_resized_bounds(
+    initial: Aabb,
+    handle: ResizeHandle,
+    world: [f32; 2],
+    keep_aspect: bool,
+) -> Aabb {
+    let mut b = initial;
+    match handle {
+        ResizeHandle::TopLeft => {
+            b.min_x = world[0].min(b.max_x - 16.0);
+            b.min_y = world[1].min(b.max_y - 16.0);
+        }
+        ResizeHandle::Top => b.min_y = world[1].min(b.max_y - 16.0),
+        ResizeHandle::TopRight => {
+            b.max_x = world[0].max(b.min_x + 16.0);
+            b.min_y = world[1].min(b.max_y - 16.0);
+        }
+        ResizeHandle::Right => b.max_x = world[0].max(b.min_x + 16.0),
+        ResizeHandle::BottomRight => {
+            b.max_x = world[0].max(b.min_x + 16.0);
+            b.max_y = world[1].max(b.min_y + 16.0);
+        }
+        ResizeHandle::Bottom => b.max_y = world[1].max(b.min_y + 16.0),
+        ResizeHandle::BottomLeft => {
+            b.min_x = world[0].min(b.max_x - 16.0);
+            b.max_y = world[1].max(b.min_y + 16.0);
+        }
+        ResizeHandle::Left => b.min_x = world[0].min(b.max_x - 16.0),
+    }
+    if keep_aspect
+        && matches!(
+            handle,
+            ResizeHandle::TopLeft
+                | ResizeHandle::TopRight
+                | ResizeHandle::BottomRight
+                | ResizeHandle::BottomLeft
+        )
+    {
+        let aspect = (initial.width() / initial.height().max(1.0)).max(0.05);
+        let cur_w = b.width();
+        let cur_h = b.height();
+        let (target_w, target_h) = if cur_w / cur_h.max(1.0) > aspect {
+            (cur_w, (cur_w / aspect).max(16.0))
+        } else {
+            ((cur_h * aspect).max(16.0), cur_h)
+        };
+        match handle {
+            ResizeHandle::TopLeft => {
+                b.min_x = initial.max_x - target_w;
+                b.min_y = initial.max_y - target_h;
+            }
+            ResizeHandle::TopRight => {
+                b.max_x = initial.min_x + target_w;
+                b.min_y = initial.max_y - target_h;
+            }
+            ResizeHandle::BottomRight => {
+                b.max_x = initial.min_x + target_w;
+                b.max_y = initial.min_y + target_h;
+            }
+            ResizeHandle::BottomLeft => {
+                b.min_x = initial.max_x - target_w;
+                b.max_y = initial.min_y + target_h;
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
+fn apply_resize_to_shapes(
+    page: &mut crate::model::Page,
+    initial_bounds: Aabb,
+    new_bounds: Aabb,
+    initial_shapes: &[(String, Shape, [f32; 2])],
+) {
+    let sx = new_bounds.width() / initial_bounds.width().max(1.0);
+    let sy = new_bounds.height() / initial_bounds.height().max(1.0);
+    for (sid, init_s, init_origin) in initial_shapes {
+        let parent_origin = init_s
+            .parent_id
+            .as_deref()
+            .and_then(|pid| page.shape(pid))
+            .map(|p| shape_world_origin(page, p))
+            .unwrap_or([0.0, 0.0]);
+        let new_wx = new_bounds.min_x + (init_origin[0] - initial_bounds.min_x) * sx;
+        let new_wy = new_bounds.min_y + (init_origin[1] - initial_bounds.min_y) * sy;
+        let Some(s) = page.shape_mut(sid) else {
+            continue;
+        };
+        s.x = new_wx - parent_origin[0];
+        s.y = new_wy - parent_origin[1];
+        match (&init_s.kind, &mut s.kind) {
+            (ShapeKind::Geo { w: iw, h: ih, .. }, ShapeKind::Geo { w, h, .. })
+            | (ShapeKind::Note { w: iw, h: ih, .. }, ShapeKind::Note { w, h, .. })
+            | (ShapeKind::Frame { w: iw, h: ih, .. }, ShapeKind::Frame { w, h, .. })
+            | (ShapeKind::Image { w: iw, h: ih, .. }, ShapeKind::Image { w, h, .. }) => {
+                *w = (*iw * sx).max(8.0);
+                *h = (*ih * sy).max(8.0);
+            }
+            (ShapeKind::Text { w: iw, .. }, ShapeKind::Text { w, auto_size, .. }) => {
+                *w = (*iw * sx).max(24.0);
+                *auto_size = false;
+            }
+            (
+                ShapeKind::Arrow {
+                    start: is,
+                    end: ie,
+                    bend: ib,
+                    ..
+                },
+                ShapeKind::Arrow {
+                    start, end, bend, ..
+                },
+            ) => {
+                *start = [is[0] * sx, is[1] * sy];
+                *end = [ie[0] * sx, ie[1] * sy];
+                *bend = *ib * ((sx + sy) * 0.5);
+            }
+            (ShapeKind::Line { points: ip }, ShapeKind::Line { points }) => {
+                *points = ip.iter().map(|p| [p[0] * sx, p[1] * sy]).collect();
+            }
+            (ShapeKind::Draw { points: ip, .. }, ShapeKind::Draw { points, .. }) => {
+                *points = ip
+                    .iter()
+                    .map(|p| DrawPoint {
+                        x: p.x * sx,
+                        y: p.y * sy,
+                        p: p.p,
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_arrow_handle_drag(
+    page: &mut crate::model::Page,
+    arrow_id: &str,
+    handle: ArrowHandle,
+    world: [f32; 2],
+    shift: bool,
+    bind_target: Option<(String, [f32; 2])>,
+) {
+    let Some(origin) = page.shape(arrow_id).map(|s| shape_world_origin(page, s)) else {
+        return;
+    };
+
+    match handle {
+        ArrowHandle::Bend => {
+            if let Some(s) = page.shape_mut(arrow_id) {
+                if let ShapeKind::Arrow {
+                    start,
+                    end,
+                    bend,
+                    routing,
+                    ..
+                } = &mut s.kind
+                {
+                    let p0 = [origin[0] + start[0], origin[1] + start[1]];
+                    let p1 = [origin[0] + end[0], origin[1] + end[1]];
+                    let mx = (p0[0] + p1[0]) * 0.5;
+                    let my = (p0[1] + p1[1]) * 0.5;
+                    let dx = p1[0] - p0[0];
+                    let dy = p1[1] - p0[1];
+                    let len = dx.hypot(dy).max(1.0);
+                    let nx = -dy / len;
+                    let ny = dx / len;
+                    let proj = (world[0] - mx) * nx + (world[1] - my) * ny;
+                    let raw_bend = 2.0 * proj;
+                    if raw_bend.abs() < 12.0 {
+                        *bend = 0.0;
+                        *routing = ArrowRouting::Straight;
+                    } else {
+                        *bend = raw_bend;
+                        *routing = ArrowRouting::Curved;
+                    }
+                }
+            }
+        }
+        ArrowHandle::Start | ArrowHandle::End => {
+            let terminal = if handle == ArrowHandle::Start {
+                ArrowTerminal::Start
+            } else {
+                ArrowTerminal::End
+            };
+            page.bindings
+                .retain(|b| !(b.arrow_id == arrow_id && b.terminal == terminal));
+
+            if let Some(s) = page.shape_mut(arrow_id) {
+                if let ShapeKind::Arrow { start, end, .. } = &mut s.kind {
+                    if handle == ArrowHandle::Start {
+                        let fixed_end = [origin[0] + end[0], origin[1] + end[1]];
+                        let target = if shift {
+                            snap_point_45_deg(fixed_end, world)
+                        } else {
+                            world
+                        };
+                        *start = [target[0] - origin[0], target[1] - origin[1]];
+                    } else {
+                        let fixed_start = [origin[0] + start[0], origin[1] + start[1]];
+                        let target = if shift {
+                            snap_point_45_deg(fixed_start, world)
+                        } else {
+                            world
+                        };
+                        *end = [target[0] - origin[0], target[1] - origin[1]];
+                    }
+                }
+            }
+
+            if let Some((tid, anchor)) = bind_target {
+                page.bindings.push(Binding {
+                    id: new_id("bind"),
+                    arrow_id: arrow_id.to_string(),
+                    target_id: tid,
+                    terminal,
+                    normalized_anchor: anchor,
+                    is_exact: false,
+                });
+            }
+        }
     }
 }
 

@@ -963,6 +963,45 @@ fn paint_selection_overlay(
     theme: &ThemeSnapshot,
     selected_ids: &HashSet<String>,
 ) {
+    let accent = theme.accent();
+    let bg = theme.background();
+
+    if selected_ids.len() == 1 {
+        if let Some(id) = selected_ids.iter().next() {
+            if let Some(s) = page.shape(id) {
+                if let ShapeKind::Arrow {
+                    start,
+                    end,
+                    bend,
+                    routing,
+                    ..
+                } = &s.kind
+                {
+                    let origin = shape_world_origin(page, s);
+                    let p_start = vp.world_to_screen([origin[0] + start[0], origin[1] + start[1]]);
+                    let p_end = vp.world_to_screen([origin[0] + end[0], origin[1] + end[1]]);
+                    let mid_local = if matches!(routing, ArrowRouting::Curved) && bend.abs() >= 0.5
+                    {
+                        let ctrl = arrow_curve_control(*start, *end, *bend);
+                        eval_quad_bezier(*start, ctrl, *end, 0.5)
+                    } else {
+                        [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5]
+                    };
+                    let p_mid =
+                        vp.world_to_screen([origin[0] + mid_local[0], origin[1] + mid_local[1]]);
+
+                    for ep in [p_start, p_end] {
+                        painter.circle_filled(ep, 5.5, bg);
+                        painter.circle_stroke(ep, 5.5, Stroke::new(1.8_f32, accent));
+                    }
+                    painter.circle_filled(p_mid, 4.5, bg);
+                    painter.circle_stroke(p_mid, 4.5, Stroke::new(1.6_f32, accent));
+                    return;
+                }
+            }
+        }
+    }
+
     let mut combined: Option<Aabb> = None;
     for id in selected_ids {
         if let Some(s) = page.shape(id) {
@@ -977,7 +1016,6 @@ fn paint_selection_overlay(
         return;
     };
     let rect = vp.world_aabb_to_screen(bounds);
-    let accent = theme.accent();
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
@@ -985,7 +1023,6 @@ fn paint_selection_overlay(
         StrokeKind::Outside,
     );
 
-    let bg = theme.background();
     let handle_points = [
         rect.left_top(),
         rect.center_top(),

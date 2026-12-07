@@ -1,8 +1,9 @@
 use omadraw::model::{
-    CommentAnchor, CommentMessage, CommentThread, Document, GeoKind, Shape, ShapeKind, TextAlign,
-    VerticalAlign,
+    ArrowRouting, Arrowhead, CommentAnchor, CommentMessage, CommentThread, Document, GeoKind,
+    Shape, ShapeKind, TextAlign, VerticalAlign,
 };
 use omadraw::omarchy::{OmarchyTheme, Translator};
+use omadraw::render::headless::install_fonts;
 use omadraw::ui::shortcuts::{inject_look_key, Tool};
 use omadraw::ui::{render_window_png, OmadrawApp};
 use std::collections::HashSet;
@@ -82,4 +83,394 @@ fn offscreen_ui_renders_dark_light_danish_arabic_and_overlays() {
     // Escape closes overlays cleanly
     inject_look_key(&mut app2, "Escape");
     assert!(!app2.show_shortcuts);
+}
+
+fn step_ui(
+    ctx: &egui::Context,
+    app: &mut OmadrawApp,
+    t: &mut f64,
+    modifiers: egui::Modifiers,
+    events: Vec<egui::Event>,
+) {
+    *t += 0.04;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        time: Some(*t),
+        modifiers,
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |c| app.ui_frame(c));
+}
+
+#[test]
+fn tldraw_scroll_pan_zoom_drag_double_click_and_arrow_handles() {
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    // Reset camera cleanly centered on (0,0) zoom=1.0 for deterministic math.
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+        page.shapes.clear();
+        page.shapes.push(Shape::new(
+            "rect_a",
+            -250.0,
+            -50.0,
+            ShapeKind::Geo {
+                geo: GeoKind::Rectangle,
+                w: 120.0,
+                h: 80.0,
+                text: "A".into(),
+                align: TextAlign::Middle,
+                vertical_align: VerticalAlign::Middle,
+            },
+        ));
+        page.shapes.push(Shape::new(
+            "rect_b",
+            150.0,
+            -50.0,
+            ShapeKind::Geo {
+                geo: GeoKind::Rectangle,
+                w: 120.0,
+                h: 80.0,
+                text: "B".into(),
+                align: TextAlign::Middle,
+                vertical_align: VerticalAlign::Middle,
+            },
+        ));
+        page.shapes.push(Shape::new(
+            "arr_1",
+            -130.0,
+            -10.0,
+            ShapeKind::Arrow {
+                start: [0.0, 0.0],
+                end: [180.0, 0.0],
+                bend: 0.0,
+                routing: ArrowRouting::Straight,
+                arrowhead_start: Arrowhead::None,
+                arrowhead_end: Arrowhead::Arrow,
+                text: String::new(),
+            },
+        ));
+    }
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    let center = egui::pos2(640.0, 400.0);
+
+    // 2 warmup frames so egui widget rects/layer order settle identically to live frames
+    for _ in 0..2 {
+        step_ui(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(center)],
+        );
+    }
+
+    // 1. Plain scroll pans vertically without changing zoom
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -80.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let cam = app.doc.active_page().unwrap().camera;
+    assert!((cam.zoom - 1.0).abs() < 1e-4, "plain scroll must not zoom");
+    assert!(
+        cam.y > 40.0,
+        "plain downward scroll should pan camera down, got {}",
+        cam.y
+    );
+
+    // 2. Shift + scroll pans horizontally
+    let cam_x_before = cam.x;
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::SHIFT,
+        vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                modifiers: egui::Modifiers::SHIFT,
+            },
+        ],
+    );
+    let cam_after_shift = app.doc.active_page().unwrap().camera;
+    assert!(
+        cam_after_shift.x > cam_x_before + 30.0,
+        "Shift+scroll should pan horizontally"
+    );
+
+    // 3. Ctrl + scroll zooms anchored at cursor
+    let zoom_cursor = egui::pos2(820.0, 280.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::CTRL,
+        vec![
+            egui::Event::PointerMoved(zoom_cursor),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 120.0),
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ],
+    );
+    let cam_zoomed = app.doc.active_page().unwrap().camera;
+    assert!(cam_zoomed.zoom > 1.05, "Ctrl+scroll should zoom in");
+
+    // Drain egui's exponential scroll/zoom smoother before resetting camera for hit-tests
+    for _ in 0..8 {
+        step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    }
+    // Reset camera to clean known transform for hit-testing tests
+    {
+        let cam = &mut app.doc.active_page_mut().unwrap().camera;
+        cam.x = 0.0;
+        cam.y = 0.0;
+        cam.zoom = 1.0;
+    }
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+
+    let canvas_c = app.last_canvas_rect.center();
+    let to_screen = |wx: f32, wy: f32| egui::pos2(canvas_c.x + wx, canvas_c.y + wy);
+
+    // 4. Plain click selects shape with ZERO undo entries
+    let rect_a_center = to_screen(-190.0, -10.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(rect_a_center),
+            egui::Event::PointerButton {
+                pos: rect_a_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: rect_a_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.selected_ids.contains("rect_a"));
+    assert!(!app.history.can_undo(), "plain click must not push undo");
+
+    // 5. Pointer-down + drag moves shape with single undo entry
+    let drag_end = to_screen(-150.0, 30.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(rect_a_center),
+            egui::Event::PointerButton {
+                pos: rect_a_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(drag_end)],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: drag_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let moved_a = app.doc.active_page().unwrap().shape("rect_a").unwrap();
+    assert!(moved_a.y > -20.0, "drag should move rect_a down");
+    assert!(app.history.can_undo(), "drag must record undo");
+    app.undo();
+    let undone_a = app.doc.active_page().unwrap().shape("rect_a").unwrap();
+    assert!((undone_a.y - (-50.0)).abs() < 1e-3);
+
+    // 6. Double-click empty canvas creates Text shape & opens inline editor
+    t += 0.6;
+    let empty_pt = to_screen(0.0, 220.0);
+    for _ in 0..2 {
+        step_ui(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Modifiers::NONE,
+            vec![
+                egui::Event::PointerMoved(empty_pt),
+                egui::Event::PointerButton {
+                    pos: empty_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_ui(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerButton {
+                pos: empty_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    assert!(
+        app.inline_editor.is_some(),
+        "double-click on empty canvas should start inline text editor"
+    );
+    // Cancel empty text editor & clean up empty text shape
+    if let Some(ed) = app.inline_editor.as_mut() {
+        ed.text.clear();
+    }
+    app.commit_inline_edit();
+
+    // 7. Select arrow, drag End handle onto rect_b -> creates Binding, then drag Bend handle
+    app.selected_ids.clear();
+    app.selected_ids.insert("arr_1".into());
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    let end_handle = to_screen(50.0, -10.0); // arr_1 starts (-130,-10) + end (180,0) = (50,-10)
+    let rect_b_target = to_screen(170.0, -10.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(end_handle),
+            egui::Event::PointerButton {
+                pos: end_handle,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(rect_b_target)],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: rect_b_target,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    {
+        let page = app.doc.active_page().unwrap();
+        assert!(
+            page.bindings
+                .iter()
+                .any(|b| b.arrow_id == "arr_1" && b.target_id == "rect_b"),
+            "dragging arrow end handle onto rect_b must bind it"
+        );
+    }
+
+    // Drag arrow Bend handle down 60px
+    let (s_pt, e_pt) = match &app.doc.active_page().unwrap().shape("arr_1").unwrap().kind {
+        ShapeKind::Arrow { start, end, .. } => (*start, *end),
+        _ => panic!(),
+    };
+    let arr_orig = app.doc.active_page().unwrap().shape("arr_1").unwrap();
+    let mid_wx = arr_orig.x + (s_pt[0] + e_pt[0]) * 0.5;
+    let mid_wy = arr_orig.y + (s_pt[1] + e_pt[1]) * 0.5;
+    let mid_screen = to_screen(mid_wx, mid_wy);
+    let bend_drag = to_screen(mid_wx, mid_wy + 60.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(mid_screen),
+            egui::Event::PointerButton {
+                pos: mid_screen,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(bend_drag)],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: bend_drag,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    match &app.doc.active_page().unwrap().shape("arr_1").unwrap().kind {
+        ShapeKind::Arrow { bend, routing, .. } => {
+            assert!(bend.abs() > 40.0, "bend should update, got {bend}");
+            assert_eq!(*routing, ArrowRouting::Curved);
+        }
+        _ => panic!(),
+    }
 }
