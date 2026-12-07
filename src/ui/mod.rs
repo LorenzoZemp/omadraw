@@ -861,15 +861,22 @@ impl OmadrawApp {
 
     pub fn zoom_to_fit(&mut self) {
         let rect = self.last_canvas_rect;
+        let rtl = self.translator.is_rtl();
+        let left_pad = if rtl { 255.0 } else { 44.0 };
+        let right_pad = if rtl { 44.0 } else { 255.0 };
+        let safe_w = (rect.width() - left_pad - right_pad).max(320.0);
+        let safe_h = (rect.height() - 150.0).max(240.0);
+        // Shift camera slightly away from the side inspector so shapes fit cleanly in view.
+        let shift_x = (right_pad - left_pad) * 0.5;
         if let Some(page) = self.doc.active_page_mut() {
             if let Some(bounds) = page_content_bounds(page) {
-                let padded = bounds.expand(80.0);
-                let zoom = ((rect.width() / padded.width().max(1.0))
-                    .min(rect.height() / padded.height().max(1.0)))
-                .clamp(0.15, 2.5);
+                let padded = bounds.expand(48.0);
+                let zoom = ((safe_w / padded.width().max(1.0))
+                    .min(safe_h / padded.height().max(1.0)))
+                .clamp(0.15, 2.0);
                 let c = padded.center();
                 page.camera = Camera {
-                    x: c[0],
+                    x: c[0] + shift_x / zoom,
                     y: c[1],
                     zoom,
                 };

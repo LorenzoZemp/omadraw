@@ -219,7 +219,8 @@ enum Commands {
     },
     /// Apply a JSON batch of AgentOp commands
     Batch {
-        json: Option<String>,
+        #[arg(value_name = "JSON")]
+        ops_json: Option<String>,
         #[arg(long)]
         stdin: bool,
         #[arg(long)]
@@ -874,11 +875,11 @@ fn execute_cli(cli: Cli) -> Result<CliDispatch, String> {
             Ok(CliDispatch::Exit(0))
         }
         Commands::Batch {
-            json,
+            ops_json,
             stdin,
             ops_file,
         } => {
-            let raw = read_text_input(json, stdin, ops_file, "batch ops JSON")?;
+            let raw = read_text_input(ops_json, stdin, ops_file, "batch ops JSON")?;
             let ops_list = parse_batch_ops(&raw)?;
             run_ops_command(file_opt, doc_filter.as_deref(), ops_list, json_mode)?;
             Ok(CliDispatch::Exit(0))

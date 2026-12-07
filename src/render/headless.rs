@@ -390,9 +390,10 @@ pub fn render_egui_ui_png(
 
     let total = warmup_frames + 1;
     let mut last_output = None;
-    for _ in 0..total {
+    for frame_idx in 0..total {
         let mut input = raw_input.clone();
         input.viewport_id = egui::ViewportId::ROOT;
+        input.time = Some(frame_idx as f64 * 0.5);
         let out = ctx.run(input, |c| {
             ui_fn(c);
         });

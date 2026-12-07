@@ -57,6 +57,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
 
     egui::Area::new(Id::new("omadraw_top_bar"))
         .anchor(anchor, offset)
+        .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
@@ -83,7 +84,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                         .unwrap_or_else(|| "Page 1".into());
                     if ui
                         .add(
-                            Button::new(RichText::new(format!("{page_name} ▾")).size(13.0))
+                            Button::new(RichText::new(format!("{page_name} v")).size(13.0))
                                 .corner_radius(chip_radius(snap)),
                         )
                         .clicked()
@@ -133,6 +134,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
         };
         egui::Area::new(Id::new("omadraw_main_menu"))
             .anchor(anchor, menu_offset)
+            .fade_in(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
@@ -198,6 +200,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
         };
         egui::Area::new(Id::new("omadraw_page_menu"))
             .anchor(anchor, page_offset)
+            .fade_in(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
@@ -315,14 +318,16 @@ pub fn show_style_inspector(
     } else {
         Align2::RIGHT_TOP
     };
+    let comments_shift = if app.show_comments { 294.0 } else { 0.0 };
     let offset = if rtl {
-        Vec2::new(14.0, 14.0)
+        Vec2::new(14.0 + comments_shift, 14.0)
     } else {
-        Vec2::new(-14.0, 14.0)
+        Vec2::new(-14.0 - comments_shift, 14.0)
     };
 
     egui::Area::new(Id::new("omadraw_style_inspector"))
         .anchor(anchor, offset)
+        .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
@@ -547,6 +552,7 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
     if app.show_geo_picker {
         egui::Area::new(Id::new("omadraw_geo_picker"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(60.0, -68.0))
+            .fade_in(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
@@ -574,6 +580,7 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
 
     egui::Area::new(Id::new("omadraw_tool_dock"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+        .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
@@ -842,6 +849,7 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
 
     egui::Area::new(Id::new("omadraw_zoom_pill"))
         .anchor(anchor, offset)
+        .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
@@ -900,7 +908,12 @@ pub fn show_comments_panel(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(app.t("comments.title")).strong().size(15.0));
+                ui.label(
+                    RichText::new(app.t("comments.title"))
+                        .strong()
+                        .size(15.0)
+                        .color(snap.foreground()),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").clicked() {
                         app.show_comments = false;
@@ -1067,6 +1080,7 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new("omadraw_shortcuts_backdrop"))
         .fixed_pos(screen.min)
+        .fade_in(false)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             ui.painter().rect_filled(
@@ -1078,6 +1092,7 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
 
     egui::Area::new(Id::new("omadraw_shortcuts_modal"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fade_in(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
             let r = snap.radius.min(12);
@@ -1087,7 +1102,8 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
                 .corner_radius(CornerRadius::same(r))
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
-                    ui.set_min_width(540.0);
+                    ui.set_min_width(640.0);
+                    ui.spacing_mut().item_spacing.x = 24.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(app.t("shortcuts.title"))
@@ -1140,6 +1156,7 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
 pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot) {
     egui::Area::new(Id::new("omadraw_quit_confirm"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fade_in(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
             let r = snap.radius.min(12);
@@ -1200,6 +1217,7 @@ pub fn show_toast(
 ) {
     egui::Area::new(Id::new("omadraw_toast"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -68.0))
+        .fade_in(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
             let border = if is_error {
