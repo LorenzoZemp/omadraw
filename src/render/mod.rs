@@ -1,0 +1,1144 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use egui::{
+    epaint::{Mesh, PathShape, Vertex},
+    Align, Color32, CornerRadius, FontFamily as EguiFontFamily, FontId, Painter, Pos2, Rect,
+    Stroke, StrokeKind, Vec2,
+};
+
+use crate::model::geometry::{
+    arrow_curve_control, arrow_polyline_local, estimate_text_size, eval_quad_bezier,
+    rotate_point_around, shape_local_bounds, shape_world_bounds, shape_world_origin, Aabb,
+    SnapGuide,
+};
+use crate::model::sketch::{
+    geo_outline_polygon, geo_stroke_polylines, hachure_lines_for_polygon, styled_segment,
+};
+use crate::model::{
+    ArrowRouting, Arrowhead, Camera, CommentAnchor, DashStyle, Document, FillStyle, FontFamily,
+    Page, PaletteColor, Shape, ShapeKind, TextAlign, VerticalAlign,
+};
+use crate::omarchy::i18n::visual_text_auto;
+use crate::omarchy::ThemeSnapshot;
+
+pub mod headless;
+pub mod svg;
+
+/// Caches decoded `egui::TextureHandle` instances keyed by `(asset_id, byte_len)`.
+#[derive(Default)]
+pub struct TextureCache {
+    textures: HashMap<String, (egui::TextureHandle, [u32; 2])>,
+}
+
+impl TextureCache {
+    pub fn get_or_load(
+        &mut self,
+        ctx: &egui::Context,
+        asset_id: &str,
+        bytes: &[u8],
+    ) -> Option<&egui::TextureHandle> {
+        if !self.textures.contains_key(asset_id) {
+            let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            let color_image =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+            let handle = ctx.load_texture(
+                format!("omadraw_asset_{asset_id}"),
+                color_image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.textures.insert(asset_id.to_string(), (handle, [w, h]));
+        }
+        self.textures.get(asset_id).map(|(h, _)| h)
+    }
+
+    pub fn clear(&mut self) {
+        self.textures.clear();
+    }
+}
+
+/// Maps between world coordinates and screen coordinates inside `canvas_rect`.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportTransform {
+    pub canvas_rect: Rect,
+    pub camera: Camera,
+}
+
+impl ViewportTransform {
+    pub fn new(canvas_rect: Rect, camera: Camera) -> Self {
+        Self {
+            canvas_rect,
+            camera,
+        }
+    }
+
+    pub fn world_to_screen(self, p: [f32; 2]) -> Pos2 {
+        let c = self.canvas_rect.center();
+        Pos2::new(
+            c.x + (p[0] - self.camera.x) * self.camera.zoom,
+            c.y + (p[1] - self.camera.y) * self.camera.zoom,
+        )
+    }
+
+    pub fn screen_to_world(self, pos: Pos2) -> [f32; 2] {
+        let c = self.canvas_rect.center();
+        let z = self.camera.zoom.max(0.05);
+        [
+            self.camera.x + (pos.x - c.x) / z,
+            self.camera.y + (pos.y - c.y) / z,
+        ]
+    }
+
+    pub fn world_aabb_to_screen(self, aabb: Aabb) -> Rect {
+        let min = self.world_to_screen([aabb.min_x, aabb.min_y]);
+        let max = self.world_to_screen([aabb.max_x, aabb.max_y]);
+        Rect::from_two_pos(min, max)
+    }
+}
+
+static EMPTY_SELECTED: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+
+/// Interactive overlays and visibility toggles passed to `paint_canvas`.
+pub struct RenderOptions<'a> {
+    pub show_grid: bool,
+    pub show_minimap: bool,
+    pub show_selection: bool,
+    pub show_comments: bool,
+    pub selected_ids: &'a HashSet<String>,
+    pub hovered_shape_id: Option<&'a str>,
+    pub binding_target_id: Option<&'a str>,
+    pub editing_shape_id: Option<&'a str>,
+    pub marquee: Option<Aabb>,
+    pub snap_guides: &'a [SnapGuide],
+    pub eraser_trail: &'a [[f32; 2]],
+    pub draft_shape: Option<&'a Shape>,
+    pub selected_comment_id: Option<&'a str>,
+    pub rtl_ui: bool,
+}
+
+impl<'a> Default for RenderOptions<'a> {
+    fn default() -> Self {
+        Self {
+            show_grid: false,
+            show_minimap: false,
+            show_selection: false,
+            show_comments: false,
+            selected_ids: &EMPTY_SELECTED,
+            hovered_shape_id: None,
+            binding_target_id: None,
+            editing_shape_id: None,
+            marquee: None,
+            snap_guides: &[],
+            eraser_trail: &[],
+            draft_shape: None,
+            selected_comment_id: None,
+            rtl_ui: false,
+        }
+    }
+}
+
+pub fn egui_font_family(font: FontFamily) -> EguiFontFamily {
+    match font {
+        FontFamily::Draw => EguiFontFamily::Name("draw".into()),
+        FontFamily::Sans => EguiFontFamily::Proportional,
+        FontFamily::Serif => EguiFontFamily::Name("serif".into()),
+        FontFamily::Mono => EguiFontFamily::Monospace,
+    }
+}
+
+fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
+    let a = ((c.a() as f32) * opacity.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn fill_color_for(
+    theme: &ThemeSnapshot,
+    color: PaletteColor,
+    fill: FillStyle,
+    opacity: f32,
+) -> Option<Color32> {
+    let base = theme.palette_color(color);
+    match fill {
+        FillStyle::None | FillStyle::Pattern => None,
+        FillStyle::Semi => Some(apply_opacity(base, 0.22 * opacity)),
+        FillStyle::Solid => Some(apply_opacity(base, 0.92 * opacity)),
+    }
+}
+
+fn label_color_on_fill(theme: &ThemeSnapshot, color: PaletteColor, fill: FillStyle) -> Color32 {
+    if fill == FillStyle::Solid {
+        let base = theme.palette_color(color);
+        let lum = crate::omarchy::theme::relative_luminance([base.r(), base.g(), base.b()]);
+        if lum > 0.22 {
+            Color32::from_rgb(0x16, 0x16, 0x18)
+        } else {
+            Color32::from_rgb(0xf8, 0xf8, 0xfa)
+        }
+    } else {
+        theme.foreground()
+    }
+}
+
+/// Paints the infinite canvas, grid, shapes, comments, selection handles, and minimap.
+/// Used identically by both the interactive GUI and the headless PNG exporter.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_canvas(
+    ctx: &egui::Context,
+    painter: &Painter,
+    canvas_rect: Rect,
+    doc: &Document,
+    page: &Page,
+    theme: &ThemeSnapshot,
+    textures: &mut TextureCache,
+    opts: &RenderOptions<'_>,
+) {
+    let vp = ViewportTransform::new(canvas_rect, page.camera);
+    let clipped = painter.with_clip_rect(canvas_rect);
+
+    // 1. Background
+    clipped.rect_filled(canvas_rect, CornerRadius::ZERO, theme.background());
+
+    // 2. Dot grid
+    if opts.show_grid {
+        paint_dot_grid(&clipped, vp, theme);
+    }
+
+    // 3. Shapes in z-order (Frames first if equal z, preserving explicit z-order)
+    let mut ordered = page.sorted_shapes();
+    ordered.sort_by(|a, b| {
+        let a_frame = matches!(a.kind, ShapeKind::Frame { .. });
+        let b_frame = matches!(b.kind, ShapeKind::Frame { .. });
+        match a.z_index.cmp(&b.z_index) {
+            std::cmp::Ordering::Equal => b_frame.cmp(&a_frame),
+            other => other,
+        }
+    });
+
+    for shape in ordered {
+        if matches!(shape.kind, ShapeKind::Group) {
+            continue;
+        }
+        let is_editing = opts.editing_shape_id == Some(shape.id.as_str());
+        paint_shape(
+            &clipped, ctx, vp, doc, page, shape, theme, textures, is_editing,
+        );
+    }
+
+    if let Some(draft) = opts.draft_shape {
+        paint_shape(&clipped, ctx, vp, doc, page, draft, theme, textures, false);
+    }
+
+    // 4. Binding target highlight halo
+    if let Some(target_id) = opts.binding_target_id {
+        if let Some(target) = page.shape(target_id) {
+            let b = shape_world_bounds(page, target).expand(6.0 / page.camera.zoom.max(0.2));
+            let r = vp.world_aabb_to_screen(b);
+            let accent = apply_opacity(theme.accent(), 0.9);
+            clipped.rect_stroke(
+                r,
+                CornerRadius::same(theme.radius.min(8)),
+                Stroke::new(2.5_f32, accent),
+                StrokeKind::Outside,
+            );
+        }
+    }
+
+    // 5. Hovered outline
+    if opts.show_selection {
+        if let Some(hid) = opts.hovered_shape_id {
+            if !opts.selected_ids.contains(hid) {
+                if let Some(hs) = page.shape(hid) {
+                    let r = vp.world_aabb_to_screen(shape_world_bounds(page, hs));
+                    clipped.rect_stroke(
+                        r,
+                        CornerRadius::same(2),
+                        Stroke::new(1.2_f32, apply_opacity(theme.accent(), 0.55)),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. Selection box + 8 resize handles + rotation handle
+    if opts.show_selection && !opts.selected_ids.is_empty() {
+        paint_selection_overlay(&clipped, vp, page, theme, opts.selected_ids);
+    }
+
+    // 7. Smart alignment guides
+    for guide in opts.snap_guides {
+        let guide_color = theme.palette_color(PaletteColor::Red);
+        match *guide {
+            SnapGuide::Vertical { x, y1, y2 } => {
+                let p1 = vp.world_to_screen([x, y1]);
+                let p2 = vp.world_to_screen([x, y2]);
+                paint_dashed_screen_line(
+                    &clipped,
+                    p1,
+                    p2,
+                    Stroke::new(1.2_f32, guide_color),
+                    5.0,
+                    4.0,
+                );
+            }
+            SnapGuide::Horizontal { y, x1, x2 } => {
+                let p1 = vp.world_to_screen([x1, y]);
+                let p2 = vp.world_to_screen([x2, y]);
+                paint_dashed_screen_line(
+                    &clipped,
+                    p1,
+                    p2,
+                    Stroke::new(1.2_f32, guide_color),
+                    5.0,
+                    4.0,
+                );
+            }
+        }
+    }
+
+    // 8. Marquee selection box
+    if let Some(m) = opts.marquee {
+        let r = vp.world_aabb_to_screen(m);
+        clipped.rect_filled(r, CornerRadius::ZERO, apply_opacity(theme.accent(), 0.12));
+        clipped.rect_stroke(
+            r,
+            CornerRadius::ZERO,
+            Stroke::new(1.2_f32, theme.accent()),
+            StrokeKind::Inside,
+        );
+    }
+
+    // 9. Eraser trail
+    if opts.eraser_trail.len() >= 2 {
+        let pts: Vec<Pos2> = opts
+            .eraser_trail
+            .iter()
+            .map(|p| vp.world_to_screen(*p))
+            .collect();
+        clipped.add(PathShape::line(
+            pts,
+            Stroke::new(
+                4.0_f32,
+                apply_opacity(theme.palette_color(PaletteColor::Red), 0.55),
+            ),
+        ));
+    }
+
+    // 10. Anchored comment pins
+    if opts.show_comments {
+        paint_comment_pins(&clipped, vp, doc, page, theme, opts.selected_comment_id);
+    }
+
+    // 11. Corner minimap
+    if opts.show_minimap {
+        paint_minimap(&clipped, canvas_rect, vp, page, theme, opts.rtl_ui);
+    }
+}
+
+fn paint_dot_grid(painter: &Painter, vp: ViewportTransform, theme: &ThemeSnapshot) {
+    let mut step = 24.0_f32;
+    while step * vp.camera.zoom < 14.0 {
+        step *= 2.0;
+    }
+    while step * vp.camera.zoom > 72.0 {
+        step *= 0.5;
+    }
+
+    let top_left = vp.screen_to_world(vp.canvas_rect.min);
+    let bottom_right = vp.screen_to_world(vp.canvas_rect.max);
+
+    let start_x = (top_left[0] / step).floor() * step;
+    let start_y = (top_left[1] / step).floor() * step;
+
+    let dot_color = apply_opacity(theme.muted(), if theme.light { 0.42 } else { 0.35 });
+    let radius = (1.3 * vp.camera.zoom.clamp(0.6, 1.3)).max(0.9);
+
+    let mut x = start_x;
+    let mut count = 0usize;
+    while x <= bottom_right[0] && count < 6000 {
+        let mut y = start_y;
+        while y <= bottom_right[1] && count < 6000 {
+            let sp = vp.world_to_screen([x, y]);
+            painter.circle_filled(sp, radius, dot_color);
+            y += step;
+            count += 1;
+        }
+        x += step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_shape(
+    painter: &Painter,
+    ctx: &egui::Context,
+    vp: ViewportTransform,
+    doc: &Document,
+    page: &Page,
+    shape: &Shape,
+    theme: &ThemeSnapshot,
+    textures: &mut TextureCache,
+    is_editing: bool,
+) {
+    let origin = shape_world_origin(page, shape);
+    let local_b = shape_local_bounds(page, shape);
+    let world_center = [
+        origin[0] + local_b.center()[0],
+        origin[1] + local_b.center()[1],
+    ];
+    let to_screen = |lx: f32, ly: f32| -> Pos2 {
+        let wp = rotate_point_around(
+            [origin[0] + lx, origin[1] + ly],
+            world_center,
+            shape.rotation,
+        );
+        vp.world_to_screen(wp)
+    };
+    let to_screen_pt = |lp: [f32; 2]| to_screen(lp[0], lp[1]);
+
+    let stroke_col = apply_opacity(theme.palette_color(shape.style.color), shape.opacity);
+    let stroke_w = (shape.style.size.px() * vp.camera.zoom).max(1.0);
+    let stroke = Stroke::new(stroke_w, stroke_col);
+
+    match &shape.kind {
+        ShapeKind::Geo {
+            geo,
+            w,
+            h,
+            text,
+            align,
+            vertical_align,
+        } => {
+            let poly = geo_outline_polygon(*geo, *w, *h);
+            let screen_poly: Vec<Pos2> = poly.iter().copied().map(to_screen_pt).collect();
+
+            if let Some(fill) =
+                fill_color_for(theme, shape.style.color, shape.style.fill, shape.opacity)
+            {
+                paint_polygon_filled(
+                    painter,
+                    &screen_poly,
+                    fill,
+                    to_screen_pt([*w * 0.5, *h * 0.5]),
+                );
+            } else if shape.style.fill == FillStyle::Pattern {
+                let hachure = hachure_lines_for_polygon(&poly, 9.0);
+                let h_stroke =
+                    Stroke::new((stroke_w * 0.65).max(1.0), apply_opacity(stroke_col, 0.48));
+                for (a, b) in hachure {
+                    painter.line_segment([to_screen_pt(a), to_screen_pt(b)], h_stroke);
+                }
+            }
+
+            let strokes = geo_stroke_polylines(
+                &shape.id,
+                *geo,
+                *w,
+                *h,
+                shape.style.dash,
+                shape.style.size.px(),
+            );
+            for line in strokes {
+                if line.len() >= 2 {
+                    let spts: Vec<Pos2> = line.into_iter().map(to_screen_pt).collect();
+                    painter.add(PathShape::line(spts, stroke));
+                }
+            }
+
+            if !is_editing && !text.is_empty() {
+                let text_col = apply_opacity(
+                    label_color_on_fill(theme, shape.style.color, shape.style.fill),
+                    shape.opacity,
+                );
+                let pad = 12.0;
+                let box_w = ((*w - pad * 2.0) * vp.camera.zoom).max(20.0);
+                let font_px = (shape.style.size.font_px() * vp.camera.zoom).max(8.0);
+                paint_aligned_text(
+                    painter,
+                    ctx,
+                    text,
+                    to_screen_pt([pad, pad]),
+                    box_w,
+                    ((*h - pad * 2.0) * vp.camera.zoom).max(12.0),
+                    font_px,
+                    egui_font_family(shape.style.font),
+                    text_col,
+                    *align,
+                    *vertical_align,
+                );
+            }
+        }
+        ShapeKind::Note { text, w, h } => {
+            let note_poly = [[0.0, 0.0], [*w, 0.0], [*w, *h], [0.0, *h]];
+            let screen_poly: Vec<Pos2> = note_poly.iter().copied().map(to_screen_pt).collect();
+            let shadow_poly: Vec<Pos2> = note_poly
+                .iter()
+                .map(|p| to_screen_pt([p[0] + 4.0, p[1] + 5.0]))
+                .collect();
+            paint_polygon_filled(
+                painter,
+                &shadow_poly,
+                Color32::from_rgba_unmultiplied(0, 0, 0, if theme.light { 35 } else { 85 }),
+                to_screen_pt([*w * 0.5 + 4.0, *h * 0.5 + 5.0]),
+            );
+
+            let bg = apply_opacity(theme.note_bg(shape.style.color), shape.opacity);
+            paint_polygon_filled(
+                painter,
+                &screen_poly,
+                bg,
+                to_screen_pt([*w * 0.5, *h * 0.5]),
+            );
+            let border = Stroke::new(
+                (1.4 * vp.camera.zoom).max(1.0),
+                apply_opacity(theme.palette_color(shape.style.color), 0.55 * shape.opacity),
+            );
+            let mut closed = screen_poly;
+            if let Some(first) = closed.first().copied() {
+                closed.push(first);
+            }
+            painter.add(PathShape::line(closed, border));
+
+            if !is_editing && !text.is_empty() {
+                let pad = 14.0;
+                paint_aligned_text(
+                    painter,
+                    ctx,
+                    text,
+                    to_screen_pt([pad, pad]),
+                    ((*w - pad * 2.0) * vp.camera.zoom).max(20.0),
+                    ((*h - pad * 2.0) * vp.camera.zoom).max(20.0),
+                    (shape.style.size.font_px() * vp.camera.zoom).max(8.0),
+                    egui_font_family(shape.style.font),
+                    apply_opacity(theme.foreground(), shape.opacity),
+                    TextAlign::Middle,
+                    VerticalAlign::Middle,
+                );
+            }
+        }
+        ShapeKind::Frame { name, w, h } => {
+            let min = vp.world_to_screen(origin);
+            let max = vp.world_to_screen([origin[0] + *w, origin[1] + *h]);
+            let rect = Rect::from_two_pos(min, max);
+            let r = CornerRadius::same(theme.radius.min(10));
+            let frame_bg = apply_opacity(
+                theme.surface_bg(),
+                if theme.light { 0.35 } else { 0.45 } * shape.opacity,
+            );
+            let frame_border = apply_opacity(theme.surface_border(), shape.opacity);
+            painter.rect_filled(rect, r, frame_bg);
+            painter.rect_stroke(
+                rect,
+                r,
+                Stroke::new((1.5 * vp.camera.zoom).max(1.0), frame_border),
+                StrokeKind::Inside,
+            );
+
+            if !is_editing && !name.is_empty() {
+                let label = visual_text_auto(name);
+                let font = FontId::new(
+                    (13.0 * vp.camera.zoom).max(9.0),
+                    EguiFontFamily::Proportional,
+                );
+                let galley = painter.layout_no_wrap(
+                    label,
+                    font,
+                    apply_opacity(theme.muted(), shape.opacity),
+                );
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(rect.min.x, rect.min.y - galley.size().y - 8.0),
+                    Vec2::new(galley.size().x + 12.0, galley.size().y + 4.0),
+                );
+                painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(theme.radius.min(4)),
+                    theme.surface_bg(),
+                );
+                painter.galley(
+                    Pos2::new(pill_rect.min.x + 6.0, pill_rect.min.y + 2.0),
+                    galley,
+                    theme.foreground(),
+                );
+            }
+        }
+        ShapeKind::Text {
+            text,
+            w,
+            auto_size,
+            align,
+        } => {
+            if !is_editing && !text.is_empty() {
+                let [tw, th] = estimate_text_size(text, shape.style.size.font_px(), *w, *auto_size);
+                paint_aligned_text(
+                    painter,
+                    ctx,
+                    text,
+                    to_screen_pt([0.0, 0.0]),
+                    (tw * vp.camera.zoom).max(20.0),
+                    (th * vp.camera.zoom).max(14.0),
+                    (shape.style.size.font_px() * vp.camera.zoom).max(8.0),
+                    egui_font_family(shape.style.font),
+                    stroke_col,
+                    *align,
+                    VerticalAlign::Start,
+                );
+            }
+        }
+        ShapeKind::Draw {
+            points, is_closed, ..
+        } => {
+            if points.len() == 1 {
+                painter.circle_filled(
+                    to_screen(points[0].x, points[0].y),
+                    stroke_w * 0.6,
+                    stroke_col,
+                );
+            } else if points.len() >= 2 {
+                let mut screen_pts: Vec<Pos2> =
+                    points.iter().map(|p| to_screen(p.x, p.y)).collect();
+                if *is_closed {
+                    if let Some(fill) =
+                        fill_color_for(theme, shape.style.color, shape.style.fill, shape.opacity)
+                    {
+                        let center = to_screen_pt(local_b.center());
+                        paint_polygon_filled(painter, &screen_pts, fill, center);
+                    }
+                    if let Some(first) = screen_pts.first().copied() {
+                        screen_pts.push(first);
+                    }
+                }
+                painter.add(PathShape::line(screen_pts, stroke));
+            }
+        }
+        ShapeKind::Line { points } => {
+            for (idx, w) in points.windows(2).enumerate() {
+                let seg_seed = format!("{}_{idx}", shape.id);
+                for poly in styled_segment(
+                    &seg_seed,
+                    w[0],
+                    w[1],
+                    shape.style.dash,
+                    shape.style.size.px(),
+                ) {
+                    if poly.len() >= 2 {
+                        let spts: Vec<Pos2> = poly.into_iter().map(to_screen_pt).collect();
+                        painter.add(PathShape::line(spts, stroke));
+                    }
+                }
+            }
+        }
+        ShapeKind::Arrow {
+            start,
+            end,
+            bend,
+            routing,
+            arrowhead_start,
+            arrowhead_end,
+            text,
+        } => {
+            let poly = arrow_polyline_local(*start, *end, *bend, *routing);
+            let spts: Vec<Pos2> = if *routing == ArrowRouting::Straight
+                && shape.style.dash != DashStyle::Solid
+            {
+                for sub in styled_segment(
+                    &shape.id,
+                    *start,
+                    *end,
+                    shape.style.dash,
+                    shape.style.size.px(),
+                ) {
+                    if sub.len() >= 2 {
+                        let pts: Vec<Pos2> = sub.into_iter().map(to_screen_pt).collect();
+                        painter.add(PathShape::line(pts, stroke));
+                    }
+                }
+                Vec::new()
+            } else {
+                match shape.style.dash {
+                    DashStyle::Dashed | DashStyle::Dotted => {
+                        let d = if shape.style.dash == DashStyle::Dashed {
+                            shape.style.size.px() * 3.5
+                        } else {
+                            shape.style.size.px() * 0.7
+                        };
+                        let g = shape.style.size.px() * 2.2;
+                        for seg in poly.windows(2) {
+                            for sub in crate::model::sketch::dashed_segment(seg[0], seg[1], d, g) {
+                                let pts: Vec<Pos2> = sub.into_iter().map(to_screen_pt).collect();
+                                painter.add(PathShape::line(pts, stroke));
+                            }
+                        }
+                        Vec::new()
+                    }
+                    _ => poly.iter().copied().map(to_screen_pt).collect(),
+                }
+            };
+
+            if spts.len() >= 2 {
+                painter.add(PathShape::line(spts, stroke));
+            }
+
+            if poly.len() >= 2 {
+                let s0 = to_screen_pt(poly[0]);
+                let s1 = to_screen_pt(poly[1]);
+                let e0 = to_screen_pt(poly[poly.len() - 2]);
+                let e1 = to_screen_pt(poly[poly.len() - 1]);
+                let head_sz = (11.0 + shape.style.size.px() * 1.3) * vp.camera.zoom.clamp(0.4, 2.0);
+                paint_arrowhead(
+                    painter,
+                    s1,
+                    s0,
+                    *arrowhead_start,
+                    stroke_col,
+                    stroke_w,
+                    head_sz,
+                );
+                paint_arrowhead(
+                    painter,
+                    e0,
+                    e1,
+                    *arrowhead_end,
+                    stroke_col,
+                    stroke_w,
+                    head_sz,
+                );
+            }
+
+            if !is_editing && !text.is_empty() {
+                let mid_local = match *routing {
+                    ArrowRouting::Curved if bend.abs() >= 0.5 => {
+                        let ctrl = arrow_curve_control(*start, *end, *bend);
+                        eval_quad_bezier(*start, ctrl, *end, 0.5)
+                    }
+                    ArrowRouting::Elbow if poly.len() >= 3 => [
+                        (poly[1][0] + poly[2][0]) * 0.5,
+                        (poly[1][1] + poly[2][1]) * 0.5,
+                    ],
+                    _ => [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5],
+                };
+                let mid = to_screen_pt(mid_local);
+                let label = visual_text_auto(text);
+                let font = FontId::new(
+                    (13.0 * vp.camera.zoom).max(9.0),
+                    egui_font_family(shape.style.font),
+                );
+                let galley = painter.layout_no_wrap(label, font, stroke_col);
+                let pill = Rect::from_center_size(mid, galley.size() + Vec2::new(12.0, 6.0));
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(theme.radius.min(4)),
+                    apply_opacity(theme.background(), 0.92),
+                );
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(theme.radius.min(4)),
+                    Stroke::new(1.0_f32, apply_opacity(stroke_col, 0.35)),
+                    StrokeKind::Inside,
+                );
+                painter.galley(pill.min + Vec2::new(6.0, 3.0), galley, stroke_col);
+            }
+        }
+        ShapeKind::Image {
+            asset_id,
+            w,
+            h,
+            alt,
+        } => {
+            let min = vp.world_to_screen(origin);
+            let max = vp.world_to_screen([origin[0] + *w, origin[1] + *h]);
+            let rect = Rect::from_two_pos(min, max);
+            if let Some(asset) = doc.assets.get(asset_id) {
+                if let Some(tex) = textures.get_or_load(ctx, asset_id, &asset.bytes) {
+                    painter.image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        apply_opacity(Color32::WHITE, shape.opacity),
+                    );
+                    return;
+                }
+            }
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(theme.radius.min(6)),
+                theme.surface_bg(),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(theme.radius.min(6)),
+                Stroke::new(1.0_f32, theme.muted()),
+                StrokeKind::Inside,
+            );
+            let label = if alt.is_empty() {
+                "Image"
+            } else {
+                alt.as_str()
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(13.0),
+                theme.muted(),
+            );
+        }
+        ShapeKind::Group => {}
+    }
+}
+
+fn paint_polygon_filled(painter: &Painter, pts: &[Pos2], fill: Color32, center: Pos2) {
+    if pts.len() < 3 {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    let center_idx = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color: fill,
+    });
+    for &p in pts {
+        mesh.vertices.push(Vertex {
+            pos: p,
+            uv: egui::epaint::WHITE_UV,
+            color: fill,
+        });
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        let a = center_idx + 1 + i;
+        let b = center_idx + 1 + ((i + 1) % n);
+        mesh.indices.extend_from_slice(&[center_idx, a, b]);
+    }
+    painter.add(mesh);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_aligned_text(
+    painter: &Painter,
+    _ctx: &egui::Context,
+    text: &str,
+    top_left: Pos2,
+    box_w: f32,
+    box_h: f32,
+    font_px: f32,
+    family: EguiFontFamily,
+    color: Color32,
+    align: TextAlign,
+    vertical_align: VerticalAlign,
+) {
+    let visual = visual_text_auto(text);
+    let egui_align = match align {
+        TextAlign::Start => Align::LEFT,
+        TextAlign::Middle => Align::Center,
+        TextAlign::End => Align::RIGHT,
+    };
+    let mut job = egui::text::LayoutJob::simple(visual, FontId::new(font_px, family), color, box_w);
+    job.halign = egui_align;
+    let galley = painter.layout_job(job);
+    let gsize = galley.size();
+
+    let x = match align {
+        TextAlign::Start => top_left.x,
+        TextAlign::Middle => top_left.x + (box_w - gsize.x) * 0.5,
+        TextAlign::End => top_left.x + (box_w - gsize.x),
+    };
+    let y = match vertical_align {
+        VerticalAlign::Start => top_left.y,
+        VerticalAlign::Middle => top_left.y + ((box_h - gsize.y) * 0.5).max(0.0),
+        VerticalAlign::End => top_left.y + (box_h - gsize.y).max(0.0),
+    };
+    // Note: `painter.galley` renders already-aligned `galley` relative to `pos` for left-aligned,
+    // and when `job.halign` is `Center` / `RIGHT` in egui, galley rows are positioned relative to `wrap_width` [0..box_w]!
+    let draw_x = match align {
+        TextAlign::Start => top_left.x,
+        TextAlign::Middle => top_left.x + box_w * 0.5,
+        TextAlign::End => top_left.x + box_w,
+    };
+    let _ = x;
+    painter.galley(Pos2::new(draw_x, y), galley, color);
+}
+
+fn paint_arrowhead(
+    painter: &Painter,
+    from: Pos2,
+    tip: Pos2,
+    head: Arrowhead,
+    color: Color32,
+    stroke_w: f32,
+    size: f32,
+) {
+    let dx = tip.x - from.x;
+    let dy = tip.y - from.y;
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+
+    match head {
+        Arrowhead::None => {}
+        Arrowhead::Arrow => {
+            let p1 = Pos2::new(
+                tip.x - ux * size + nx * size * 0.52,
+                tip.y - uy * size + ny * size * 0.52,
+            );
+            let p2 = Pos2::new(
+                tip.x - ux * size - nx * size * 0.52,
+                tip.y - uy * size - ny * size * 0.52,
+            );
+            painter.add(PathShape::line(
+                vec![p1, tip, p2],
+                Stroke::new(stroke_w, color),
+            ));
+        }
+        Arrowhead::Triangle => {
+            let p1 = Pos2::new(
+                tip.x - ux * size + nx * size * 0.48,
+                tip.y - uy * size + ny * size * 0.48,
+            );
+            let p2 = Pos2::new(
+                tip.x - ux * size - nx * size * 0.48,
+                tip.y - uy * size - ny * size * 0.48,
+            );
+            paint_polygon_filled(painter, &[tip, p1, p2], color, tip);
+        }
+        Arrowhead::Dot => {
+            painter.circle_filled(tip, size * 0.34, color);
+        }
+        Arrowhead::Diamond => {
+            let half = size * 0.55;
+            let p_mid = Pos2::new(tip.x - ux * half, tip.y - uy * half);
+            let p_back = Pos2::new(tip.x - ux * half * 2.0, tip.y - uy * half * 2.0);
+            let p1 = Pos2::new(p_mid.x + nx * half * 0.6, p_mid.y + ny * half * 0.6);
+            let p2 = Pos2::new(p_mid.x - nx * half * 0.6, p_mid.y - ny * half * 0.6);
+            paint_polygon_filled(painter, &[tip, p1, p_back, p2], color, p_mid);
+        }
+    }
+}
+
+fn paint_selection_overlay(
+    painter: &Painter,
+    vp: ViewportTransform,
+    page: &Page,
+    theme: &ThemeSnapshot,
+    selected_ids: &HashSet<String>,
+) {
+    let mut combined: Option<Aabb> = None;
+    for id in selected_ids {
+        if let Some(s) = page.shape(id) {
+            let b = shape_world_bounds(page, s);
+            combined = Some(match combined {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+    }
+    let Some(bounds) = combined else {
+        return;
+    };
+    let rect = vp.world_aabb_to_screen(bounds);
+    let accent = theme.accent();
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.5_f32, accent),
+        StrokeKind::Outside,
+    );
+
+    let bg = theme.background();
+    let handle_points = [
+        rect.left_top(),
+        rect.center_top(),
+        rect.right_top(),
+        rect.right_center(),
+        rect.right_bottom(),
+        rect.center_bottom(),
+        rect.left_bottom(),
+        rect.left_center(),
+    ];
+    for p in handle_points {
+        let hr = Rect::from_center_size(p, Vec2::splat(8.0));
+        painter.rect_filled(hr, CornerRadius::same(2), bg);
+        painter.rect_stroke(
+            hr,
+            CornerRadius::same(2),
+            Stroke::new(1.5_f32, accent),
+            StrokeKind::Outside,
+        );
+    }
+
+    // Rotation handle above top center.
+    let top = rect.center_top();
+    let rot_pos = Pos2::new(top.x, top.y - 22.0);
+    painter.line_segment([top, rot_pos], Stroke::new(1.2_f32, accent));
+    painter.circle_filled(rot_pos, 4.5, bg);
+    painter.circle_stroke(rot_pos, 4.5, Stroke::new(1.5_f32, accent));
+}
+
+fn paint_dashed_screen_line(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let total = dx.hypot(dy);
+    if total < 1.0 {
+        return;
+    }
+    let ux = dx / total;
+    let uy = dy / total;
+    let mut d = 0.0;
+    while d < total {
+        let end = (d + dash).min(total);
+        painter.line_segment(
+            [
+                Pos2::new(a.x + ux * d, a.y + uy * d),
+                Pos2::new(a.x + ux * end, a.y + uy * end),
+            ],
+            stroke,
+        );
+        d += dash + gap;
+    }
+}
+
+pub fn comment_pin_world_pos(page: &Page, anchor: &CommentAnchor) -> [f32; 2] {
+    match anchor {
+        CommentAnchor::Page { x, y } => [*x, *y],
+        CommentAnchor::Shape { shape_id, offset } => {
+            if let Some(s) = page.shape(shape_id) {
+                let b = shape_world_bounds(page, s);
+                [b.max_x + offset[0], b.min_y + offset[1]]
+            } else {
+                *offset
+            }
+        }
+    }
+}
+
+fn paint_comment_pins(
+    painter: &Painter,
+    vp: ViewportTransform,
+    doc: &Document,
+    page: &Page,
+    theme: &ThemeSnapshot,
+    selected_comment_id: Option<&str>,
+) {
+    for (idx, thread) in doc
+        .comments
+        .iter()
+        .filter(|c| c.page_id == page.id)
+        .enumerate()
+    {
+        let wp = comment_pin_world_pos(page, &thread.anchor);
+        let sp = vp.world_to_screen(wp);
+        let is_selected = selected_comment_id == Some(thread.id.as_str());
+        let fill = if thread.resolved {
+            apply_opacity(theme.muted(), 0.7)
+        } else if is_selected {
+            theme.accent()
+        } else {
+            theme.palette_color(PaletteColor::Blue)
+        };
+        let fg = if is_selected {
+            theme.accent_foreground()
+        } else {
+            Color32::WHITE
+        };
+        let r = if is_selected { 13.0 } else { 11.0 };
+        painter.circle_filled(sp, r, fill);
+        painter.circle_stroke(sp, r, Stroke::new(1.5_f32, theme.background()));
+        painter.text(
+            sp,
+            egui::Align2::CENTER_CENTER,
+            format!("{}", idx + 1),
+            FontId::proportional(11.0),
+            fg,
+        );
+    }
+}
+
+fn paint_minimap(
+    painter: &Painter,
+    canvas_rect: Rect,
+    vp: ViewportTransform,
+    page: &Page,
+    theme: &ThemeSnapshot,
+    rtl_ui: bool,
+) {
+    let map_w = 172.0;
+    let map_h = 112.0;
+    let margin = 16.0;
+    let min_x = if rtl_ui {
+        canvas_rect.right() - margin - map_w
+    } else {
+        canvas_rect.left() + margin
+    };
+    let min_y = canvas_rect.bottom() - margin - map_h - 46.0;
+    let map_rect = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(map_w, map_h));
+
+    let radius = CornerRadius::same(theme.radius.min(8));
+    painter.rect_filled(map_rect, radius, apply_opacity(theme.surface_bg(), 0.92));
+    painter.rect_stroke(
+        map_rect,
+        radius,
+        Stroke::new(1.0_f32, theme.surface_border()),
+        StrokeKind::Inside,
+    );
+
+    let view_tl = vp.screen_to_world(canvas_rect.min);
+    let view_br = vp.screen_to_world(canvas_rect.max);
+    let view_aabb = Aabb::from_xywh(
+        view_tl[0],
+        view_tl[1],
+        view_br[0] - view_tl[0],
+        view_br[1] - view_tl[1],
+    );
+    let world_bounds = crate::model::geometry::page_content_bounds(page)
+        .map(|b| b.union(view_aabb).expand(120.0))
+        .unwrap_or_else(|| view_aabb.expand(200.0));
+
+    let pad = 8.0;
+    let inner = map_rect.shrink(pad);
+    let scale = (inner.width() / world_bounds.width().max(1.0))
+        .min(inner.height() / world_bounds.height().max(1.0));
+    let world_center = world_bounds.center();
+    let map_center = inner.center();
+
+    let to_map = |wp: [f32; 2]| -> Pos2 {
+        Pos2::new(
+            map_center.x + (wp[0] - world_center[0]) * scale,
+            map_center.y + (wp[1] - world_center[1]) * scale,
+        )
+    };
+
+    for s in &page.shapes {
+        if matches!(s.kind, ShapeKind::Group) {
+            continue;
+        }
+        let b = shape_world_bounds(page, s);
+        let r = Rect::from_two_pos(to_map([b.min_x, b.min_y]), to_map([b.max_x, b.max_y]));
+        let c = apply_opacity(theme.palette_color(s.style.color), 0.7);
+        painter.rect_filled(r, CornerRadius::ZERO, c);
+    }
+
+    let vr = Rect::from_two_pos(
+        to_map([view_aabb.min_x, view_aabb.min_y]),
+        to_map([view_aabb.max_x, view_aabb.max_y]),
+    )
+    .intersect(inner);
+    painter.rect_filled(vr, CornerRadius::ZERO, apply_opacity(theme.accent(), 0.14));
+    painter.rect_stroke(
+        vr,
+        CornerRadius::ZERO,
+        Stroke::new(1.2_f32, theme.accent()),
+        StrokeKind::Inside,
+    );
+}

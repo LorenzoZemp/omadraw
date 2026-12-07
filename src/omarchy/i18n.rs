@@ -188,28 +188,14 @@ impl Translator {
 
     /// Shapes Arabic glyphs and reorders BiDi lines visually for `egui` rendering when RTL chars are present.
     pub fn visual_text(&self, text: &str) -> String {
-        if !contains_rtl_char(text) {
-            return text.to_string();
-        }
-        let default_level = if self.is_rtl() {
-            Some(Level::rtl())
-        } else {
-            None
-        };
-        text.split('\n')
-            .map(|line| {
-                if !contains_rtl_char(line) {
-                    return line.to_string();
-                }
-                let shaped = shape_arabic(line);
-                let bidi = BidiInfo::new(&shaped, default_level);
-                match bidi.paragraphs.first() {
-                    Some(para) => bidi.reorder_line(para, para.range.clone()).into_owned(),
-                    None => shaped,
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        visual_text_with_level(
+            text,
+            if self.is_rtl() {
+                Some(Level::rtl())
+            } else {
+                None
+            },
+        )
     }
 
     fn candidate_langs(&self, full: &str) -> Vec<String> {
@@ -286,6 +272,31 @@ impl Drop for Translator {
             let _ = handle.join();
         }
     }
+}
+
+/// Shapes Arabic glyphs and reorders BiDi lines automatically when RTL characters appear.
+pub fn visual_text_auto(text: &str) -> String {
+    visual_text_with_level(text, None)
+}
+
+fn visual_text_with_level(text: &str, default_level: Option<Level>) -> String {
+    if !contains_rtl_char(text) {
+        return text.to_string();
+    }
+    text.split('\n')
+        .map(|line| {
+            if !contains_rtl_char(line) {
+                return line.to_string();
+            }
+            let shaped = shape_arabic(line);
+            let bidi = BidiInfo::new(&shaped, default_level);
+            match bidi.paragraphs.first() {
+                Some(para) => bidi.reorder_line(para, para.range.clone()).into_owned(),
+                None => shaped,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Reads and normalizes the language code from `path`, defaulting to `"en"`.
