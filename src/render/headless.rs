@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use egui::{
@@ -13,7 +14,14 @@ use crate::omarchy::ThemeSnapshot;
 
 use super::{paint_canvas, RenderOptions, TextureCache};
 
-/// Installs system Noto / Liberation fonts (including Arabic fallback) alongside egui defaults.
+static HAS_NERD_FONT: AtomicBool = AtomicBool::new(false);
+
+/// Returns true when a system Nerd Font was found and loaded into egui's font fallback/icon family.
+pub fn has_nerd_font() -> bool {
+    HAS_NERD_FONT.load(Ordering::Relaxed)
+}
+
+/// Installs system Noto / Liberation / Nerd fonts (including Arabic fallback) alongside egui defaults.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
 
@@ -48,6 +56,16 @@ pub fn install_fonts(ctx: &egui::Context) {
                 "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
                 "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
                 "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+            ],
+        ),
+        (
+            "nerd_font",
+            &[
+                "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMonoNerdFontPropo-Regular.ttf",
+                "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
+                "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+                "/usr/share/fonts/nerd-fonts/JetBrainsMonoNerdFont-Regular.ttf",
             ],
         ),
     ];
@@ -106,10 +124,30 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    let mut icons_family = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    if has("nerd_font") {
+        HAS_NERD_FONT.store(true, Ordering::Relaxed);
+        icons_family.insert(0, "nerd_font".to_string());
+        for key in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(fam) = defs.families.get_mut(&key) {
+                if !fam.iter().any(|f| f == "nerd_font") {
+                    fam.push("nerd_font".to_string());
+                }
+            }
+        }
+    }
+
     defs.families
         .insert(FontFamily::Name("draw".into()), draw_family);
     defs.families
         .insert(FontFamily::Name("serif".into()), serif_family);
+    defs.families
+        .insert(FontFamily::Name("icons".into()), icons_family);
 
     ctx.set_fonts(defs);
 }

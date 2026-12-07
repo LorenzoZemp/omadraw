@@ -1,6 +1,6 @@
 use egui::{
-    epaint::PathShape, Align2, Button, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect,
-    RichText, Sense, SidePanel, Stroke, StrokeKind, TextEdit, Vec2, ViewportCommand,
+    Align2, Button, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, RichText, Sense,
+    SidePanel, Stroke, StrokeKind, TextEdit, Vec2, ViewportCommand,
 };
 
 use crate::model::geometry::{AlignOp, Axis, ZOrderOp};
@@ -13,6 +13,90 @@ use crate::render::{comment_pin_world_pos, ViewportTransform};
 
 use super::shortcuts::{Tool, SHORTCUT_DOCS};
 use super::OmadrawApp;
+
+mod icons {
+    use super::Tool;
+    use crate::model::GeoKind;
+    use crate::render::headless::has_nerd_font;
+
+    fn pick(nf: &'static str, fallback: &'static str) -> &'static str {
+        if has_nerd_font() {
+            nf
+        } else {
+            fallback
+        }
+    }
+
+    pub fn tool(tool: Tool) -> &'static str {
+        match tool {
+            Tool::Select => pick("\u{F01C0}", "V"),
+            Tool::Hand => pick("\u{F182D}", "H"),
+            Tool::Draw => pick("\u{F03EB}", "D"),
+            Tool::Eraser => pick("\u{F01FE}", "E"),
+            Tool::Arrow => pick("\u{F005C}", "↗"),
+            Tool::Line => pick("\u{F055E}", "/"),
+            Tool::Text => pick("\u{F0284}", "T"),
+            Tool::Note => pick("\u{F039B}", "N"),
+            Tool::Geo(GeoKind::Ellipse) => pick("\u{F0766}", "○"),
+            Tool::Geo(GeoKind::Diamond) => pick("\u{F070C}", "◇"),
+            Tool::Geo(_) => pick("\u{F0763}", "□"),
+            Tool::Frame => pick("\u{F0423}", "#"),
+            Tool::Comment => pick("\u{F0182}", "C"),
+        }
+    }
+
+    pub fn image() -> &'static str {
+        pick("\u{F0976}", "Img")
+    }
+
+    pub fn menu() -> &'static str {
+        pick("\u{F035C}", "=")
+    }
+
+    pub fn chevron_down() -> &'static str {
+        pick("\u{F0140}", "v")
+    }
+
+    pub fn grid() -> &'static str {
+        pick("\u{F02C1}", "#")
+    }
+
+    pub fn minimap() -> &'static str {
+        pick("\u{F0982}", "Map")
+    }
+
+    pub fn comment() -> &'static str {
+        pick("\u{F0182}", "C")
+    }
+
+    pub fn help() -> &'static str {
+        pick("\u{F0625}", "?")
+    }
+
+    pub fn plus() -> &'static str {
+        pick("\u{F0415}", "+")
+    }
+
+    pub fn minus() -> &'static str {
+        pick("\u{F0374}", "-")
+    }
+
+    pub fn check() -> &'static str {
+        pick("\u{F012C}", "✓")
+    }
+
+    pub fn close() -> &'static str {
+        pick("\u{F0156}", "×")
+    }
+
+    pub fn trash() -> &'static str {
+        pick("\u{F0A7A}", "Del")
+    }
+
+    pub fn send() -> &'static str {
+        pick("\u{F048A}", ">")
+    }
+}
 
 fn panel_frame(snap: &ThemeSnapshot) -> egui::Frame {
     let r = snap.radius.min(10);
@@ -67,8 +151,11 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
 
                     if ui
                         .add(
-                            Button::new(RichText::new(app.t("file.menu")).size(13.0))
-                                .corner_radius(chip_radius(snap)),
+                            Button::new(
+                                RichText::new(format!("{}  {}", icons::menu(), app.t("file.menu")))
+                                    .size(13.0),
+                            )
+                            .corner_radius(chip_radius(snap)),
                         )
                         .clicked()
                     {
@@ -85,8 +172,11 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                         .unwrap_or_else(|| "Page 1".into());
                     if ui
                         .add(
-                            Button::new(RichText::new(format!("{page_name} v")).size(13.0))
-                                .corner_radius(chip_radius(snap)),
+                            Button::new(
+                                RichText::new(format!("{page_name}  {}", icons::chevron_down()))
+                                    .size(13.0),
+                            )
+                            .corner_radius(chip_radius(snap)),
                         )
                         .clicked()
                     {
@@ -653,141 +743,16 @@ fn paint_tool_button(
         snap.foreground()
     };
     ui.painter().rect_filled(rect, cr, bg);
-
-    let c = rect.center();
-    let s = Stroke::new(1.7_f32, fg);
-    let p = ui.painter();
-    match tool {
-        Tool::Select => {
-            let pts = vec![
-                Pos2::new(c.x - 5.0, c.y - 7.0),
-                Pos2::new(c.x - 5.0, c.y + 7.0),
-                Pos2::new(c.x - 1.0, c.y + 3.0),
-                Pos2::new(c.x + 5.0, c.y + 5.0),
-                Pos2::new(c.x - 5.0, c.y - 7.0),
-            ];
-            p.add(PathShape::line(pts, s));
-        }
-        Tool::Hand => {
-            p.circle_stroke(Pos2::new(c.x, c.y + 2.0), 5.5, s);
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 3.0, c.y - 2.0),
-                    Pos2::new(c.x - 3.0, c.y - 8.0),
-                ],
-                s,
-            );
-            p.line_segment([Pos2::new(c.x, c.y - 3.0), Pos2::new(c.x, c.y - 9.0)], s);
-            p.line_segment(
-                [
-                    Pos2::new(c.x + 3.0, c.y - 2.0),
-                    Pos2::new(c.x + 3.0, c.y - 8.0),
-                ],
-                s,
-            );
-        }
-        Tool::Draw => {
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 6.0, c.y + 6.0),
-                    Pos2::new(c.x + 6.0, c.y - 6.0),
-                ],
-                s,
-            );
-            p.circle_filled(Pos2::new(c.x - 6.0, c.y + 6.0), 2.0, fg);
-        }
-        Tool::Eraser => {
-            let r = Rect::from_center_size(c, Vec2::new(14.0, 10.0));
-            p.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
-            p.line_segment([Pos2::new(c.x, r.min.y), Pos2::new(c.x, r.max.y)], s);
-        }
-        Tool::Arrow => {
-            let tip = Pos2::new(c.x + 7.0, c.y - 7.0);
-            p.line_segment([Pos2::new(c.x - 7.0, c.y + 7.0), tip], s);
-            p.line_segment([tip, Pos2::new(tip.x - 6.0, tip.y + 1.0)], s);
-            p.line_segment([tip, Pos2::new(tip.x - 1.0, tip.y + 6.0)], s);
-        }
-        Tool::Line => {
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 7.0, c.y + 7.0),
-                    Pos2::new(c.x + 7.0, c.y - 7.0),
-                ],
-                s,
-            );
-        }
-        Tool::Text => {
-            p.text(
-                c,
-                Align2::CENTER_CENTER,
-                "T",
-                FontId::proportional(17.0),
-                fg,
-            );
-        }
-        Tool::Note => {
-            let r = Rect::from_center_size(c, Vec2::splat(15.0));
-            p.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
-            p.line_segment(
-                [
-                    Pos2::new(r.max.x - 5.0, r.max.y),
-                    Pos2::new(r.max.x, r.max.y - 5.0),
-                ],
-                s,
-            );
-        }
-        Tool::Geo(GeoKind::Ellipse) => {
-            p.circle_stroke(c, 7.5, s);
-        }
-        Tool::Geo(_) => {
-            p.rect_stroke(
-                Rect::from_center_size(c, Vec2::splat(15.0)),
-                CornerRadius::same(2),
-                s,
-                StrokeKind::Inside,
-            );
-        }
-        Tool::Frame => {
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 4.0, c.y - 8.0),
-                    Pos2::new(c.x - 4.0, c.y + 8.0),
-                ],
-                s,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(c.x + 4.0, c.y - 8.0),
-                    Pos2::new(c.x + 4.0, c.y + 8.0),
-                ],
-                s,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 8.0, c.y - 4.0),
-                    Pos2::new(c.x + 8.0, c.y - 4.0),
-                ],
-                s,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 8.0, c.y + 4.0),
-                    Pos2::new(c.x + 8.0, c.y + 4.0),
-                ],
-                s,
-            );
-        }
-        Tool::Comment => {
-            let r = Rect::from_center_size(Pos2::new(c.x, c.y - 1.0), Vec2::new(15.0, 12.0));
-            p.rect_stroke(r, CornerRadius::same(3), s, StrokeKind::Inside);
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 3.0, r.max.y),
-                    Pos2::new(c.x - 6.0, r.max.y + 4.0),
-                ],
-                s,
-            );
-        }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icons::tool(tool),
+        FontId::new(18.0, egui::FontFamily::Name("icons".into())),
+        fg,
+    );
+    if matches!(tool, Tool::Geo(_)) {
+        ui.painter()
+            .circle_filled(Pos2::new(rect.max.x - 5.0, rect.max.y - 5.0), 1.6, fg);
     }
     resp
 }
@@ -801,29 +766,12 @@ fn paint_image_tool_button(ui: &mut egui::Ui, snap: &ThemeSnapshot) -> egui::Res
         snap.background()
     };
     ui.painter().rect_filled(rect, cr, bg);
-    let c = rect.center();
-    let s = Stroke::new(1.6_f32, snap.foreground());
-    let r = Rect::from_center_size(c, Vec2::new(16.0, 13.0));
-    ui.painter()
-        .rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
-    ui.painter().circle_filled(
-        Pos2::new(r.min.x + 4.5, r.min.y + 4.5),
-        1.8,
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icons::image(),
+        FontId::new(18.0, egui::FontFamily::Name("icons".into())),
         snap.foreground(),
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(r.min.x + 2.0, r.max.y - 2.0),
-            Pos2::new(c.x + 1.0, c.y),
-        ],
-        s,
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(c.x + 1.0, c.y),
-            Pos2::new(r.max.x - 2.0, r.max.y - 2.0),
-        ],
-        s,
     );
     resp
 }
@@ -853,7 +801,7 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
             panel_frame(snap).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if style_chip(ui, snap, "-", false).clicked() {
+                    if style_chip(ui, snap, icons::minus(), false).clicked() {
                         app.zoom_by(1.0 / 1.2);
                     }
                     if style_chip(ui, snap, &format!("{zoom_pct}%"), false)
@@ -862,22 +810,41 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
                     {
                         app.zoom_reset();
                     }
-                    if style_chip(ui, snap, "+", false).clicked() {
+                    if style_chip(ui, snap, icons::plus(), false).clicked() {
                         app.zoom_by(1.2);
                     }
                     ui.separator();
-                    if style_chip(ui, snap, &app.t("view.toggle_grid"), app.show_grid).clicked() {
+                    if style_chip(
+                        ui,
+                        snap,
+                        &format!("{}  {}", icons::grid(), app.t("view.toggle_grid")),
+                        app.show_grid,
+                    )
+                    .clicked()
+                    {
                         app.show_grid = !app.show_grid;
                     }
-                    if style_chip(ui, snap, &app.t("view.toggle_minimap"), app.show_minimap)
-                        .clicked()
+                    if style_chip(
+                        ui,
+                        snap,
+                        &format!("{}  {}", icons::minimap(), app.t("view.toggle_minimap")),
+                        app.show_minimap,
+                    )
+                    .clicked()
                     {
                         app.show_minimap = !app.show_minimap;
                     }
-                    if style_chip(ui, snap, &app.t("comments.title"), app.show_comments).clicked() {
+                    if style_chip(
+                        ui,
+                        snap,
+                        &format!("{}  {}", icons::comment(), app.t("comments.title")),
+                        app.show_comments,
+                    )
+                    .clicked()
+                    {
                         app.show_comments = !app.show_comments;
                     }
-                    if style_chip(ui, snap, "?", app.show_shortcuts).clicked() {
+                    if style_chip(ui, snap, icons::help(), app.show_shortcuts).clicked() {
                         app.show_shortcuts = !app.show_shortcuts;
                     }
                 });
@@ -1250,7 +1217,7 @@ fn show_open_comment_popover(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
-                ui.set_width(268.0);
+                ui.set_width(284.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("#{pin_idx}"))
@@ -1265,13 +1232,19 @@ fn show_open_comment_popover(
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
+                        if ui.small_button(icons::close()).clicked() {
                             close_popover = true;
                         }
-                        if ui.small_button(&delete_lbl).clicked() {
+                        if ui
+                            .small_button(format!("{} {}", icons::trash(), delete_lbl))
+                            .clicked()
+                        {
                             delete_thread = true;
                         }
-                        if ui.small_button(&resolve_lbl).clicked() {
+                        if ui
+                            .small_button(format!("{} {}", icons::check(), resolve_lbl))
+                            .clicked()
+                        {
                             toggle_resolve = true;
                         }
                     });
@@ -1299,7 +1272,7 @@ fn show_open_comment_popover(
                     let reply_resp = ui.add(
                         TextEdit::singleline(&mut app.comment_draft)
                             .hint_text(&reply_placeholder)
-                            .desired_width(196.0),
+                            .desired_width(180.0),
                     );
                     if app.popover_reply_focus {
                         reply_resp.request_focus();
@@ -1311,10 +1284,12 @@ fn show_open_comment_popover(
                     {
                         send_reply = true;
                     }
-                    let send_btn =
-                        Button::new(RichText::new(&send_lbl).color(snap.accent_foreground()))
-                            .fill(snap.accent())
-                            .corner_radius(chip_radius(snap));
+                    let send_btn = Button::new(
+                        RichText::new(format!("{} {}", icons::send(), send_lbl))
+                            .color(snap.accent_foreground()),
+                    )
+                    .fill(snap.accent())
+                    .corner_radius(chip_radius(snap));
                     if ui.add(send_btn).clicked() {
                         send_reply = true;
                     }
