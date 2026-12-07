@@ -308,8 +308,8 @@ pub fn arrow_polyline_local(
                 vec![start, end]
             } else {
                 let ctrl = arrow_curve_control(start, end, bend);
-                (0..=20)
-                    .map(|i| eval_quad_bezier(start, ctrl, end, i as f32 / 20.0))
+                (0..=32)
+                    .map(|i| eval_quad_bezier(start, ctrl, end, i as f32 / 32.0))
                     .collect()
             }
         }

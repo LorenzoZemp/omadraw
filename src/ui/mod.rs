@@ -2172,7 +2172,7 @@ impl OmadrawApp {
                 let last = points.last().copied();
                 let should_push = match last {
                     Some(lp) => {
-                        (world[0] - lp.x).hypot(world[1] - lp.y) >= 2.0 / vp.camera.zoom.max(0.2)
+                        (world[0] - lp.x).hypot(world[1] - lp.y) >= 2.5 / vp.camera.zoom.max(0.2)
                     }
                     None => true,
                 };

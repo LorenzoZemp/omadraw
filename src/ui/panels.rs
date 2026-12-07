@@ -722,17 +722,33 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
         });
 }
 
-fn paint_tool_button(
-    ui: &mut egui::Ui,
-    snap: &ThemeSnapshot,
-    tool: Tool,
-    active: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-    let cr = CornerRadius::same(snap.radius.min(6));
+fn galley_visual_bounds(galley: &egui::Galley) -> Rect {
+    let mb = galley.mesh_bounds;
+    if mb.is_finite() && mb.width() > 0.0 && mb.height() > 0.0 {
+        mb
+    } else {
+        galley.rect
+    }
+}
+
+fn paint_centered_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    icon: &str,
+    size: f32,
+    color: Color32,
+) {
+    let font = FontId::new(size, egui::FontFamily::Name("icons".into()));
+    let galley = painter.layout_no_wrap(icon.to_string(), font, color);
+    let bounds = galley_visual_bounds(&galley);
+    let pos = center - bounds.center().to_vec2();
+    painter.galley(pos, galley, color);
+}
+
+fn chip_colors(snap: &ThemeSnapshot, active: bool, hovered: bool) -> (Color32, Color32) {
     let bg = if active {
         snap.accent()
-    } else if resp.hovered() {
+    } else if hovered {
         snap.selection()
     } else {
         snap.background()
@@ -742,14 +758,107 @@ fn paint_tool_button(
     } else {
         snap.foreground()
     };
+    (bg, fg)
+}
+
+fn icon_chip(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    icon: &str,
+    icon_size: f32,
+    size: Vec2,
+    active: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let cr = CornerRadius::same(snap.radius.min(4));
+    let (bg, fg) = chip_colors(snap, active, resp.hovered());
     ui.painter().rect_filled(rect, cr, bg);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icons::tool(tool),
-        FontId::new(18.0, egui::FontFamily::Name("icons".into())),
-        fg,
+    paint_centered_icon(ui.painter(), rect.center(), icon, icon_size, fg);
+    resp
+}
+
+fn text_chip(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    label: &str,
+    min_width: f32,
+    active: bool,
+) -> egui::Response {
+    let font = FontId::proportional(11.5);
+    let preview_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), font.clone(), snap.foreground());
+    let width = (preview_galley.size().x + 10.0).max(min_width);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let cr = CornerRadius::same(snap.radius.min(4));
+    let (bg, fg) = chip_colors(snap, active, resp.hovered());
+    ui.painter().rect_filled(rect, cr, bg);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let gsize = galley.size();
+    let pos = Pos2::new(
+        rect.center().x - gsize.x * 0.5,
+        rect.center().y - gsize.y * 0.5,
     );
+    ui.painter().galley(pos, galley, fg);
+    resp
+}
+
+fn icon_label_chip(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    icon: &str,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let icon_font = FontId::new(13.0, egui::FontFamily::Name("icons".into()));
+    let label_font = FontId::proportional(11.5);
+    let icon_galley_tmp =
+        ui.painter()
+            .layout_no_wrap(icon.to_string(), icon_font.clone(), snap.foreground());
+    let icon_bounds = galley_visual_bounds(&icon_galley_tmp);
+    let label_galley_tmp =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), label_font.clone(), snap.foreground());
+
+    let pad_x = 6.0;
+    let gap = 4.0;
+    let total_w = pad_x + icon_bounds.width() + gap + label_galley_tmp.size().x + pad_x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 22.0), Sense::click());
+    let cr = CornerRadius::same(snap.radius.min(4));
+    let (bg, fg) = chip_colors(snap, active, resp.hovered());
+    ui.painter().rect_filled(rect, cr, bg);
+
+    let icon_galley = ui
+        .painter()
+        .layout_no_wrap(icon.to_string(), icon_font, fg);
+    let ib = galley_visual_bounds(&icon_galley);
+    let icon_center = Pos2::new(rect.min.x + pad_x + ib.width() * 0.5, rect.center().y);
+    ui.painter()
+        .galley(icon_center - ib.center().to_vec2(), icon_galley, fg);
+
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), label_font, fg);
+    let lsize = label_galley.size();
+    let label_pos = Pos2::new(
+        rect.min.x + pad_x + ib.width() + gap,
+        rect.center().y - lsize.y * 0.5,
+    );
+    ui.painter().galley(label_pos, label_galley, fg);
+    resp
+}
+
+fn paint_tool_button(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    tool: Tool,
+    active: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let cr = CornerRadius::same(snap.radius.min(6));
+    let (bg, fg) = chip_colors(snap, active, resp.hovered());
+    ui.painter().rect_filled(rect, cr, bg);
+    paint_centered_icon(ui.painter(), rect.center(), icons::tool(tool), 18.0, fg);
     if matches!(tool, Tool::Geo(_)) {
         ui.painter()
             .circle_filled(Pos2::new(rect.max.x - 5.0, rect.max.y - 5.0), 1.6, fg);
@@ -760,19 +869,9 @@ fn paint_tool_button(
 fn paint_image_tool_button(ui: &mut egui::Ui, snap: &ThemeSnapshot) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     let cr = CornerRadius::same(snap.radius.min(6));
-    let bg = if resp.hovered() {
-        snap.selection()
-    } else {
-        snap.background()
-    };
+    let (bg, fg) = chip_colors(snap, false, resp.hovered());
     ui.painter().rect_filled(rect, cr, bg);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icons::image(),
-        FontId::new(18.0, egui::FontFamily::Name("icons".into())),
-        snap.foreground(),
-    );
+    paint_centered_icon(ui.painter(), rect.center(), icons::image(), 18.0, fg);
     resp
 }
 
@@ -798,57 +897,94 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
         .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
-            panel_frame(snap).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if style_chip(ui, snap, icons::minus(), false).clicked() {
-                        app.zoom_by(1.0 / 1.2);
-                    }
-                    if style_chip(ui, snap, &format!("{zoom_pct}%"), false)
-                        .on_hover_text(app.t("view.zoom_reset"))
+            let r = snap.radius.min(10);
+            egui::Frame::NONE
+                .fill(snap.surface_bg())
+                .stroke(Stroke::new(1.0_f32, snap.surface_border()))
+                .corner_radius(CornerRadius::same(r))
+                .inner_margin(egui::Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if icon_chip(
+                            ui,
+                            snap,
+                            icons::minus(),
+                            12.5,
+                            Vec2::new(22.0, 22.0),
+                            false,
+                        )
                         .clicked()
-                    {
-                        app.zoom_reset();
-                    }
-                    if style_chip(ui, snap, icons::plus(), false).clicked() {
-                        app.zoom_by(1.2);
-                    }
-                    ui.separator();
-                    if style_chip(
-                        ui,
-                        snap,
-                        &format!("{}  {}", icons::grid(), app.t("view.toggle_grid")),
-                        app.show_grid,
-                    )
-                    .clicked()
-                    {
-                        app.show_grid = !app.show_grid;
-                    }
-                    if style_chip(
-                        ui,
-                        snap,
-                        &format!("{}  {}", icons::minimap(), app.t("view.toggle_minimap")),
-                        app.show_minimap,
-                    )
-                    .clicked()
-                    {
-                        app.show_minimap = !app.show_minimap;
-                    }
-                    if style_chip(
-                        ui,
-                        snap,
-                        &format!("{}  {}", icons::comment(), app.t("comments.title")),
-                        app.show_comments,
-                    )
-                    .clicked()
-                    {
-                        app.show_comments = !app.show_comments;
-                    }
-                    if style_chip(ui, snap, icons::help(), app.show_shortcuts).clicked() {
-                        app.show_shortcuts = !app.show_shortcuts;
-                    }
+                        {
+                            app.zoom_by(1.0 / 1.2);
+                        }
+                        if text_chip(ui, snap, &format!("{zoom_pct}%"), 38.0, false)
+                            .on_hover_text(app.t("view.zoom_reset"))
+                            .clicked()
+                        {
+                            app.zoom_reset();
+                        }
+                        if icon_chip(
+                            ui,
+                            snap,
+                            icons::plus(),
+                            12.5,
+                            Vec2::new(22.0, 22.0),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            app.zoom_by(1.2);
+                        }
+                        ui.separator();
+                        if icon_label_chip(
+                            ui,
+                            snap,
+                            icons::grid(),
+                            &app.t("view.toggle_grid"),
+                            app.show_grid,
+                        )
+                        .clicked()
+                        {
+                            app.show_grid = !app.show_grid;
+                        }
+                        if icon_label_chip(
+                            ui,
+                            snap,
+                            icons::minimap(),
+                            &app.t("view.toggle_minimap"),
+                            app.show_minimap,
+                        )
+                        .clicked()
+                        {
+                            app.show_minimap = !app.show_minimap;
+                        }
+                        if icon_label_chip(
+                            ui,
+                            snap,
+                            icons::comment(),
+                            &app.t("comments.title"),
+                            app.show_comments,
+                        )
+                        .clicked()
+                        {
+                            app.show_comments = !app.show_comments;
+                        }
+                        if icon_chip(
+                            ui,
+                            snap,
+                            icons::help(),
+                            13.0,
+                            Vec2::new(24.0, 22.0),
+                            app.show_shortcuts,
+                        )
+                        .on_hover_text(app.t("shortcuts.title"))
+                        .clicked()
+                        {
+                            app.show_shortcuts = !app.show_shortcuts;
+                        }
+                    });
                 });
-            });
         });
 }
 

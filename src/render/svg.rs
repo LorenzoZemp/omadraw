@@ -7,7 +7,8 @@ use crate::model::geometry::{
     shape_local_bounds, shape_world_origin, Aabb,
 };
 use crate::model::sketch::{
-    geo_outline_polygon, geo_stroke_polylines, hachure_lines_for_polygon, styled_segment,
+    geo_fill_polygon, geo_stroke_polylines, hachure_lines_for_polygon, smooth_freehand_polyline,
+    styled_segment,
 };
 use crate::model::{
     ArrowRouting, Arrowhead, DashStyle, Document, FillStyle, FontFamily, PaletteColor, Shape,
@@ -165,7 +166,7 @@ fn write_shape_svg(
             align,
             vertical_align,
         } => {
-            let poly = geo_outline_polygon(*geo, *w, *h);
+            let poly = geo_fill_polygon(*geo, *w, *h, shape.style.dash);
             let (fill_hex, fill_op) = fill_attr(theme, shape.style.color, shape.style.fill);
             if fill_op > 0.0 {
                 let _ = writeln!(
@@ -283,7 +284,16 @@ fn write_shape_svg(
             points, is_closed, ..
         } => {
             let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
-            if pts.len() >= 2 {
+            if pts.len() == 1 {
+                let _ = writeln!(
+                    out,
+                    r#"    <circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="{stroke_col}" />"#,
+                    pts[0][0],
+                    pts[0][1],
+                    stroke_w * 0.5
+                );
+            } else if pts.len() >= 2 {
+                let smooth = smooth_freehand_polyline(&pts, *is_closed);
                 let (fill_hex, fill_op) = if *is_closed {
                     fill_attr(theme, shape.style.color, shape.style.fill)
                 } else {
@@ -292,7 +302,7 @@ fn write_shape_svg(
                 let _ = writeln!(
                     out,
                     r#"    <path d="{}" fill="{fill_hex}" fill-opacity="{fill_op:.2}" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
-                    polyline_d(&pts, *is_closed)
+                    polyline_d(&smooth, *is_closed)
                 );
             }
         }
@@ -307,7 +317,7 @@ fn write_shape_svg(
                 ) {
                     let _ = writeln!(
                         out,
-                        r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" />"#,
+                        r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
                         polyline_d(&seg, false)
                     );
                 }
@@ -327,7 +337,7 @@ fn write_shape_svg(
                 for seg in styled_segment(&shape.id, *start, *end, shape.style.dash, stroke_w) {
                     let _ = writeln!(
                         out,
-                        r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" />"#,
+                        r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
                         polyline_d(&seg, false)
                     );
                 }

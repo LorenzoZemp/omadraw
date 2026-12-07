@@ -4,7 +4,7 @@ use omadraw::model::geometry::{
     Axis,
 };
 use omadraw::model::sketch::{
-    geo_outline_polygon, geo_stroke_polylines, hachure_lines_for_polygon,
+    geo_outline_polygon, geo_stroke_polylines, hachure_lines_for_polygon, smooth_freehand_polyline,
 };
 use omadraw::model::{
     new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, DashStyle, Document, GeoKind, History,
@@ -223,7 +223,48 @@ fn deterministic_sketch_and_hachure() {
         3.5,
     );
     assert_eq!(p1, p2);
-    assert_eq!(p1.len(), 8); // 4 edges * 2 passes
+    assert_eq!(p1.len(), 2); // 2 smooth continuous rounded-corner loops
+    assert!(p1[0].len() > 20 && p1[1].len() > 20);
+
+    let pill = geo_stroke_polylines(
+        "pill_1",
+        GeoKind::Pill,
+        160.0,
+        60.0,
+        DashStyle::Draw,
+        3.5,
+    );
+    assert_eq!(pill.len(), 2);
+    assert!(pill[0].len() > 40);
+
+    let ellipse = geo_stroke_polylines(
+        "ellipse_1",
+        GeoKind::Ellipse,
+        140.0,
+        90.0,
+        DashStyle::Draw,
+        3.5,
+    );
+    assert_eq!(ellipse.len(), 2);
+    assert!(ellipse[0].len() > 70);
+
+    // Freehand spline smoothing tests
+    assert!(smooth_freehand_polyline(&[], false).is_empty());
+    assert_eq!(smooth_freehand_polyline(&[[10.0, 20.0]], false).len(), 1);
+    assert_eq!(
+        smooth_freehand_polyline(&[[0.0, 0.0], [10.0, 5.0]], false),
+        vec![[0.0, 0.0], [10.0, 5.0]]
+    );
+
+    let raw_open = [[0.0, 0.0], [20.0, 0.0], [40.0, 25.0], [60.0, 25.0]];
+    let smooth_open = smooth_freehand_polyline(&raw_open, false);
+    assert_eq!(smooth_open.first().copied(), Some(raw_open[0]));
+    assert_eq!(smooth_open.last().copied(), Some(raw_open[3]));
+    assert!(smooth_open.len() > raw_open.len());
+
+    let raw_closed = [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]];
+    let smooth_closed = smooth_freehand_polyline(&raw_closed, true);
+    assert!(smooth_closed.len() > raw_closed.len());
 
     let poly = geo_outline_polygon(GeoKind::Diamond, 100.0, 100.0);
     let hachure = hachure_lines_for_polygon(&poly, 10.0);
