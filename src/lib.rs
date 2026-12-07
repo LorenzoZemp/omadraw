@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod model;
 pub mod omarchy;
 pub mod render;
