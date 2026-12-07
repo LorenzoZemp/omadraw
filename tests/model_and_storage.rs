@@ -10,6 +10,10 @@ use omadraw::model::{
     new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, DashStyle, Document, GeoKind, History,
     Shape, ShapeKind, TextAlign, VerticalAlign,
 };
+use omadraw::storage::{add_image_asset, load_document, save_document};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use tempfile::tempdir;
 
 #[test]
 fn undo_redo_and_content_dirty_tracking() {
@@ -224,4 +228,132 @@ fn deterministic_sketch_and_hachure() {
     let poly = geo_outline_polygon(GeoKind::Diamond, 100.0, 100.0);
     let hachure = hachure_lines_for_polygon(&poly, 10.0);
     assert!(!hachure.is_empty());
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 100, 40, 255]));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    buf.into_inner()
+}
+
+#[test]
+fn omadraw_zip_save_load_dedup_and_permissions() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("board.omadraw");
+
+    let mut doc = Document::new("Zip Test");
+    let png = tiny_png_bytes();
+    let (id1, w1, h1) = add_image_asset(&mut doc, png.clone()).unwrap();
+    let (id2, _, _) = add_image_asset(&mut doc, png.clone()).unwrap();
+    assert_eq!(id1, id2);
+    assert_eq!((w1, h1), (4, 4));
+
+    doc.active_page_mut().unwrap().shapes.push(Shape::new(
+        "img1",
+        25.0,
+        45.0,
+        ShapeKind::Image {
+            asset_id: id1.clone(),
+            w: 120.0,
+            h: 120.0,
+            alt: "sample".into(),
+        },
+    ));
+
+    save_document(&file_path, &doc).unwrap();
+    // Verify existing permissions are preserved on overwrite.
+    std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    save_document(&file_path, &doc).unwrap();
+    let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+
+    // Inspect ZIP contents to verify `document.json` does not embed raw asset bytes.
+    let raw_zip = std::fs::File::open(&file_path).unwrap();
+    let mut zip = zip::ZipArchive::new(raw_zip).unwrap();
+    let mut doc_json = String::new();
+    zip.by_name("document.json")
+        .unwrap()
+        .read_to_string(&mut doc_json)
+        .unwrap();
+    assert!(!doc_json.contains("\"bytes\""));
+    assert!(zip.by_name(&format!("assets/{id1}.png")).is_ok());
+
+    let loaded = load_document(&file_path).unwrap();
+    assert_eq!(loaded.name, "Zip Test");
+    assert_eq!(loaded.assets.get(&id1).unwrap().bytes, png);
+    assert_eq!(loaded.active_page().unwrap().shapes.len(), 1);
+}
+
+#[test]
+fn tldr_json_best_effort_import() {
+    let dir = tempdir().unwrap();
+    let tldr_path = dir.path().join("sample.tldr");
+    let tldr = serde_json::json!({
+        "records": [
+            { "id": "page:page", "typeName": "page", "name": "Main Page" },
+            {
+                "id": "shape:box1",
+                "typeName": "shape",
+                "type": "geo",
+                "parentId": "page:page",
+                "x": 50.0,
+                "y": 60.0,
+                "props": {
+                    "geo": "rectangle",
+                    "w": 200.0,
+                    "h": 100.0,
+                    "color": "blue",
+                    "fill": "semi",
+                    "richText": {
+                        "type": "doc",
+                        "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Service A" }] }]
+                    }
+                }
+            },
+            {
+                "id": "shape:box2",
+                "typeName": "shape",
+                "type": "geo",
+                "parentId": "page:page",
+                "x": 400.0,
+                "y": 60.0,
+                "props": { "geo": "ellipse", "w": 120.0, "h": 80.0, "text": "DB" }
+            },
+            {
+                "id": "shape:arr1",
+                "typeName": "shape",
+                "type": "arrow",
+                "parentId": "page:page",
+                "x": 0.0,
+                "y": 0.0,
+                "props": { "start": { "x": 0.0, "y": 0.0 }, "end": { "x": 100.0, "y": 0.0 } }
+            },
+            {
+                "id": "binding:b1",
+                "typeName": "binding",
+                "type": "arrow",
+                "fromId": "shape:arr1",
+                "toId": "shape:box1",
+                "props": { "terminal": "start", "normalizedAnchor": { "x": 0.5, "y": 0.5 }, "isExact": false }
+            },
+            {
+                "id": "binding:b2",
+                "typeName": "binding",
+                "type": "arrow",
+                "fromId": "shape:arr1",
+                "toId": "shape:box2",
+                "props": { "terminal": "end", "normalizedAnchor": { "x": 0.5, "y": 0.5 }, "isExact": false }
+            },
+            { "id": "unknown:1", "typeName": "mystery", "foo": 42 }
+        ]
+    });
+    std::fs::write(&tldr_path, serde_json::to_string(&tldr).unwrap()).unwrap();
+
+    let doc = load_document(&tldr_path).unwrap();
+    assert_eq!(doc.pages[0].name, "Main Page");
+    assert_eq!(doc.pages[0].shapes.len(), 3);
+    assert_eq!(doc.pages[0].bindings.len(), 2);
 }
