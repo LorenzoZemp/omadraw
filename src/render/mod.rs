@@ -584,7 +584,7 @@ fn paint_shape(
                 let galley = painter.layout_no_wrap(
                     label,
                     font,
-                    apply_opacity(theme.muted(), shape.opacity),
+                    apply_opacity(theme.readable_muted(), shape.opacity),
                 );
                 let pill_rect = Rect::from_min_size(
                     Pos2::new(rect.min.x, rect.min.y - galley.size().y - 8.0),
@@ -598,7 +598,7 @@ fn paint_shape(
                 painter.galley(
                     Pos2::new(pill_rect.min.x + 6.0, pill_rect.min.y + 2.0),
                     galley,
-                    theme.foreground(),
+                    theme.readable_muted(),
                 );
             }
         }
@@ -824,7 +824,7 @@ fn paint_shape(
                 egui::Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(13.0),
-                theme.muted(),
+                theme.readable_muted(),
             );
         }
         ShapeKind::Group => {}
@@ -1385,11 +1385,7 @@ fn paint_comment_pins(
         } else {
             theme.palette_color(PaletteColor::Blue)
         };
-        let fg = if is_selected {
-            theme.accent_foreground()
-        } else {
-            Color32::WHITE
-        };
+        let fg = ThemeSnapshot::contrast_fg_for(fill);
         let r = if is_selected { 13.0 } else { 11.0 };
         painter.circle_filled(sp, r, fill);
         painter.circle_stroke(sp, r, Stroke::new(1.5_f32, theme.background()));

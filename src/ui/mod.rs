@@ -1125,6 +1125,7 @@ impl OmadrawApp {
         visuals.extreme_bg_color = snap.background();
         visuals.faint_bg_color = snap.surface_bg();
         visuals.override_text_color = Some(snap.foreground());
+        visuals.hyperlink_color = snap.accent();
         visuals.selection.bg_fill = snap.selection();
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, snap.accent());
         visuals.window_stroke = egui::Stroke::new(1.0_f32, snap.surface_border());
@@ -1138,8 +1139,8 @@ impl OmadrawApp {
         visuals.widgets.hovered.bg_fill = snap.selection();
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, snap.foreground());
         visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(r.min(6));
-        visuals.widgets.active.bg_fill = snap.accent();
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, snap.accent_foreground());
+        visuals.widgets.active.bg_fill = snap.selection();
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, snap.foreground());
         visuals.widgets.active.corner_radius = egui::CornerRadius::same(r.min(6));
         ctx.set_visuals(visuals);
     }

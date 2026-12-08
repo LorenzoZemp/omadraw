@@ -7,4 +7,4 @@ pub use portal::{
     read_clipboard_image, read_clipboard_text, write_clipboard_image, write_clipboard_text,
     ClipboardError, FilePicker, PortalFilePicker,
 };
-pub use theme::{read_theme_colors, OmarchyTheme, ThemePalette, ThemeSnapshot};
+pub use theme::{contrast_ratio, read_theme_colors, OmarchyTheme, ThemePalette, ThemeSnapshot};

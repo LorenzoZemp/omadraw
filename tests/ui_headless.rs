@@ -695,3 +695,45 @@ fn instant_comment_composer_and_thread_popover() {
     assert_eq!(updated.messages.len(), 2);
     assert_eq!(updated.messages[1].text, "Looks good");
 }
+
+#[test]
+fn unsaved_changes_modal_has_readable_foreground_text_on_dark_theme() {
+    let dark_toml =
+        "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\nmuted = \"#4a4a52\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    let snap = app.theme.snapshot();
+
+    // Open the Unsaved Changes modal on a dark theme with bright yellow accent.
+    app.pending_close_confirm = true;
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    for _ in 0..3 {
+        step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    }
+
+    // Visuals::strong_text_color() must be readable light foreground, never black accent_foreground.
+    let strong_col = ctx.style().visuals.strong_text_color();
+    assert_eq!(strong_col, snap.foreground());
+    assert!(
+        omadraw::omarchy::contrast_ratio(strong_col, snap.surface_bg()) >= 4.5,
+        "strong_text_color must have >= 4.5 contrast on surface_bg"
+    );
+
+    // Render modal PNG and verify bright foreground text pixels exist inside the center modal box.
+    let img = render_window_png(&mut app, 960, 640, &[]);
+    let mut bright_text_pixels = 0usize;
+    for y in 240..400 {
+        for x in 320..640 {
+            let p = img.get_pixel(x, y);
+            if p[0] > 200 && p[1] > 200 && p[2] > 200 {
+                bright_text_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        bright_text_pixels > 40,
+        "expected bright readable text pixels in Unsaved Changes modal, found {bright_text_pixels}"
+    );
+}

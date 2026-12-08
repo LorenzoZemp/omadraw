@@ -115,13 +115,17 @@ fn menu_item(ui: &mut egui::Ui, snap: &ThemeSnapshot, label: String, shortcut: &
     ui.horizontal(|ui| {
         let clicked = ui
             .add(
-                Button::new(label)
+                Button::new(RichText::new(label).color(snap.foreground()))
                     .frame(false)
                     .corner_radius(chip_radius(snap)),
             )
             .clicked();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(shortcut).size(11.0).color(snap.muted()));
+            ui.label(
+                RichText::new(shortcut)
+                    .size(11.0)
+                    .color(snap.readable_muted()),
+            );
         });
         clicked
     })
@@ -153,7 +157,8 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                         .add(
                             Button::new(
                                 RichText::new(format!("{}  {}", icons::menu(), app.t("file.menu")))
-                                    .size(13.0),
+                                    .size(13.0)
+                                    .color(snap.foreground()),
                             )
                             .corner_radius(chip_radius(snap)),
                         )
@@ -174,7 +179,8 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                         .add(
                             Button::new(
                                 RichText::new(format!("{page_name}  {}", icons::chevron_down()))
-                                    .size(13.0),
+                                    .size(13.0)
+                                    .color(snap.foreground()),
                             )
                             .corner_radius(chip_radius(snap)),
                         )
@@ -211,7 +217,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                     ui.label(
                         RichText::new(app.t_n("status.shapes_count", shape_count))
                             .size(11.5)
-                            .color(snap.muted()),
+                            .color(snap.readable_muted()),
                     );
                 });
             });
@@ -383,7 +389,13 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                         app.selected_ids.clear();
                     }
                     ui.separator();
-                    if ui.button(format!("+ {}", app.t("page.new"))).clicked() {
+                    if ui
+                        .button(
+                            RichText::new(format!("+ {}", app.t("page.new")))
+                                .color(snap.foreground()),
+                        )
+                        .clicked()
+                    {
                         app.history.record(&app.doc);
                         let n = (app.doc.pages.len() + 1).to_string();
                         let name = app.translator.tr_args("page.default_name", &[&n]);
@@ -443,7 +455,7 @@ pub fn show_style_inspector(
                     ui.label(
                         RichText::new(app.t("style.color"))
                             .size(11.5)
-                            .color(snap.muted()),
+                            .color(snap.readable_muted()),
                     );
                     for row in palette.chunks(5) {
                         ui.horizontal(|ui| {
@@ -482,7 +494,7 @@ pub fn show_style_inspector(
                     ui.label(
                         RichText::new(app.t("style.fill"))
                             .size(11.5)
-                            .color(snap.muted()),
+                            .color(snap.readable_muted()),
                     );
                     ui.horizontal_wrapped(|ui| {
                         for (f, key) in [
@@ -503,7 +515,7 @@ pub fn show_style_inspector(
                     ui.label(
                         RichText::new(app.t("style.dash"))
                             .size(11.5)
-                            .color(snap.muted()),
+                            .color(snap.readable_muted()),
                     );
                     ui.horizontal_wrapped(|ui| {
                         for (d, key) in [
@@ -524,7 +536,7 @@ pub fn show_style_inspector(
                     ui.label(
                         RichText::new(app.t("style.size"))
                             .size(11.5)
-                            .color(snap.muted()),
+                            .color(snap.readable_muted()),
                     );
                     ui.horizontal(|ui| {
                         for (sz, lbl) in [
@@ -545,7 +557,7 @@ pub fn show_style_inspector(
                     ui.label(
                         RichText::new(app.t("style.font"))
                             .size(11.5)
-                            .color(snap.muted()),
+                            .color(snap.readable_muted()),
                     );
                     ui.horizontal_wrapped(|ui| {
                         for (ff, key) in [
@@ -1035,7 +1047,7 @@ pub fn show_comments_panel(
                 ui.label(
                     RichText::new(app.t("comments.empty"))
                         .size(12.5)
-                        .color(snap.muted()),
+                        .color(snap.readable_muted()),
                 );
                 return;
             }
@@ -1066,13 +1078,19 @@ pub fn show_comments_panel(
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
-                                    Button::new(format!("#{}", idx + 1))
-                                        .fill(if is_sel {
-                                            snap.accent()
+                                    Button::new(RichText::new(format!("#{}", idx + 1)).color(
+                                        if is_sel {
+                                            snap.accent_foreground()
                                         } else {
-                                            snap.surface_bg()
-                                        })
-                                        .corner_radius(chip_radius(snap)),
+                                            snap.foreground()
+                                        },
+                                    ))
+                                    .fill(if is_sel {
+                                        snap.accent()
+                                    } else {
+                                        snap.surface_bg()
+                                    })
+                                    .corner_radius(chip_radius(snap)),
                                 )
                                 .clicked()
                             {
@@ -1082,7 +1100,7 @@ pub fn show_comments_panel(
                                 ui.label(
                                     RichText::new(app.t("comments.resolved_badge"))
                                         .size(11.0)
-                                        .color(snap.muted()),
+                                        .color(snap.readable_muted()),
                                 );
                             }
                             ui.with_layout(
@@ -1106,7 +1124,8 @@ pub fn show_comments_panel(
                                     msg.author,
                                     app.display_str(&msg.text)
                                 ))
-                                .size(12.5),
+                                .size(12.5)
+                                .color(snap.foreground()),
                             );
                         }
                     });
@@ -1348,7 +1367,7 @@ fn show_open_comment_popover(
                         ui.label(
                             RichText::new(&resolved_badge)
                                 .size(11.0)
-                                .color(snap.muted()),
+                                .color(snap.readable_muted()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1381,7 +1400,8 @@ fn show_open_comment_popover(
                                     msg.author,
                                     app.display_str(&msg.text)
                                 ))
-                                .size(12.5),
+                                .size(12.5)
+                                .color(snap.foreground()),
                             );
                             ui.add_space(2.0);
                         }
@@ -1488,8 +1508,13 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
-                                    Button::new(app.t("shortcuts.close"))
-                                        .corner_radius(chip_radius(snap)),
+                                    Button::new(
+                                        RichText::new(app.t("shortcuts.close"))
+                                            .color(snap.foreground()),
+                                    )
+                                    .fill(snap.background())
+                                    .stroke(Stroke::new(1.0_f32, snap.surface_border()))
+                                    .corner_radius(chip_radius(snap)),
                                 )
                                 .clicked()
                             {
@@ -1507,7 +1532,11 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
                             let col = &mut cols[col_idx];
                             for entry in *slice {
                                 col.horizontal(|ui| {
-                                    ui.label(RichText::new(app.t(entry.action_key)).size(12.5));
+                                    ui.label(
+                                        RichText::new(app.t(entry.action_key))
+                                            .size(12.5)
+                                            .color(snap.foreground()),
+                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1528,6 +1557,19 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
 }
 
 pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("omadraw_quit_backdrop"))
+        .fixed_pos(screen.min)
+        .fade_in(false)
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+            );
+        });
+
     egui::Area::new(Id::new("omadraw_quit_confirm"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fade_in(false)
@@ -1541,10 +1583,19 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
                     ui.set_min_width(340.0);
-                    ui.label(RichText::new(app.t("quit.title")).strong().size(16.0));
+                    ui.label(
+                        RichText::new(app.t("quit.title"))
+                            .strong()
+                            .size(16.0)
+                            .color(snap.foreground()),
+                    );
                     ui.add_space(6.0);
                     let name = app.display_doc_name();
-                    ui.label(RichText::new(app.t_args("quit.message", &[&name])).size(13.0));
+                    ui.label(
+                        RichText::new(app.t_args("quit.message", &[&name]))
+                            .size(13.0)
+                            .color(snap.foreground()),
+                    );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -1563,7 +1614,12 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
                         }
                         if ui
                             .add(
-                                Button::new(app.t("quit.discard")).corner_radius(chip_radius(snap)),
+                                Button::new(
+                                    RichText::new(app.t("quit.discard")).color(snap.foreground()),
+                                )
+                                .fill(snap.background())
+                                .stroke(Stroke::new(1.0_f32, snap.palette_color(PaletteColor::Red)))
+                                .corner_radius(chip_radius(snap)),
                             )
                             .clicked()
                         {
@@ -1572,7 +1628,14 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                         if ui
-                            .add(Button::new(app.t("quit.cancel")).corner_radius(chip_radius(snap)))
+                            .add(
+                                Button::new(
+                                    RichText::new(app.t("quit.cancel")).color(snap.foreground()),
+                                )
+                                .fill(snap.background())
+                                .stroke(Stroke::new(1.0_f32, snap.surface_border()))
+                                .corner_radius(chip_radius(snap)),
+                            )
                             .clicked()
                         {
                             app.pending_close_confirm = false;

@@ -1,5 +1,6 @@
 use omadraw::omarchy::{
-    plural_category, read_theme_colors, shape_arabic, OmarchyTheme, Translator,
+    contrast_ratio, plural_category, read_theme_colors, shape_arabic, OmarchyTheme, ThemeSnapshot,
+    Translator,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -263,4 +264,50 @@ fn i18n_catalog_parity_and_placeholders() {
             }
         }
     }
+}
+
+#[test]
+fn accessible_text_contrast_across_dark_and_light_themes() {
+    let dir = tempdir().unwrap();
+
+    // 1. Default dark fallback with bright accent (#FFD60A)
+    let default_snap = ThemeSnapshot::default();
+    assert!(
+        contrast_ratio(default_snap.foreground(), default_snap.surface_bg()) >= 4.5,
+        "default dark foreground contrast too low"
+    );
+    assert!(
+        contrast_ratio(default_snap.readable_muted(), default_snap.surface_bg()) >= 4.5,
+        "default dark readable_muted contrast too low on surface_bg"
+    );
+    assert!(
+        contrast_ratio(default_snap.readable_muted(), default_snap.background()) >= 4.5,
+        "default dark readable_muted contrast too low on background"
+    );
+
+    // 2. Tokyo-Night style dark theme with low-contrast muted color8 (#3b4261)
+    let tokyo = dir.path().join("tokyo.toml");
+    std::fs::write(
+        &tokyo,
+        "background = \"#1a1b26\"\nforeground = \"#c0caf5\"\naccent = \"#7aa2f7\"\ncolor8 = \"#3b4261\"\n",
+    )
+    .unwrap();
+    let tokyo_snap = ThemeSnapshot::from_palette(read_theme_colors(&tokyo), 8);
+    assert!(
+        contrast_ratio(tokyo_snap.readable_muted(), tokyo_snap.surface_bg()) >= 4.5,
+        "tokyo dark readable_muted must reach WCAG AA 4.5:1"
+    );
+
+    // 3. Catppuccin Latte light theme
+    let latte = dir.path().join("latte.toml");
+    std::fs::write(
+        &latte,
+        "mode = \"light\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\naccent = \"#1e66f5\"\ncolor8 = \"#9ca0b0\"\n",
+    )
+    .unwrap();
+    let latte_snap = ThemeSnapshot::from_palette(read_theme_colors(&latte), 8);
+    assert!(
+        contrast_ratio(latte_snap.readable_muted(), latte_snap.surface_bg()) >= 4.5,
+        "latte light readable_muted must reach WCAG AA 4.5:1"
+    );
 }

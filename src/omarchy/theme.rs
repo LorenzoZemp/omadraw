@@ -83,14 +83,45 @@ impl ThemeSnapshot {
             .unwrap_or_else(|| Color32::from_rgb(0xFF, 0xD6, 0x0A))
     }
 
-    /// High-contrast foreground color (black or white) for text on `accent()`.
-    pub fn accent_foreground(&self) -> Color32 {
-        let c = self.accent();
-        if relative_luminance([c.r(), c.g(), c.b()]) > 0.179 {
+    /// High-contrast foreground color (black or white) for text on `bg`.
+    pub fn contrast_fg_for(bg: Color32) -> Color32 {
+        if relative_luminance([bg.r(), bg.g(), bg.b()]) > 0.179 {
             Color32::BLACK
         } else {
             Color32::WHITE
         }
+    }
+
+    /// High-contrast foreground color (black or white) for text on `accent()`.
+    pub fn accent_foreground(&self) -> Color32 {
+        Self::contrast_fg_for(self.accent())
+    }
+
+    /// Returns a readable primary text color on `bg`, falling back to black/white if needed.
+    pub fn readable_on(&self, bg: Color32) -> Color32 {
+        let fg = self.foreground();
+        if contrast_ratio(fg, bg) >= 4.5 {
+            fg
+        } else {
+            Self::contrast_fg_for(bg)
+        }
+    }
+
+    /// Secondary text color guaranteed to meet WCAG AA contrast (`>= 4.5`) on UI surfaces.
+    pub fn readable_muted(&self) -> Color32 {
+        let surf = self.surface_bg();
+        let bg = self.background();
+        let target = self.readable_on(surf);
+        let start = color32_to_rgb(self.muted());
+        let end = color32_to_rgb(target);
+        for step in 0..=20 {
+            let t = step as f32 / 20.0;
+            let candidate = rgb_to_color32(lerp_rgb(start, end, t));
+            if contrast_ratio(candidate, surf) >= 4.5 && contrast_ratio(candidate, bg) >= 4.5 {
+                return candidate;
+            }
+        }
+        target
     }
 
     /// Canvas / window background color.
@@ -202,6 +233,14 @@ pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
         }
     }
     0.2126 * linearize(rgb[0]) + 0.7152 * linearize(rgb[1]) + 0.0722 * linearize(rgb[2])
+}
+
+/// Computes WCAG 2.x contrast ratio in `[1.0, 21.0]` between two colors.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance([a.r(), a.g(), a.b()]);
+    let lb = relative_luminance([b.r(), b.g(), b.b()]);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// Returns the default dark fallback palette.
