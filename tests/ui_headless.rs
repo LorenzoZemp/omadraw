@@ -919,3 +919,110 @@ fn eraser_preview_drops_opacity_before_delete_and_cancels_on_escape() {
     app.undo();
     assert_eq!(app.doc.active_page().unwrap().shapes.len(), 1);
 }
+
+#[test]
+fn keyboard_controls_main_menu_page_menu_and_quit_modal() {
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    for _ in 0..2 {
+        step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    }
+
+    let send_key = |app: &mut OmadrawApp, t: &mut f64, key: egui::Key, mods: egui::Modifiers| {
+        step_ui(
+            &ctx,
+            app,
+            t,
+            mods,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+        );
+    };
+
+    // 1. Alt+M opens Main Menu at index 0.
+    send_key(&mut app, &mut t, egui::Key::M, egui::Modifiers::ALT);
+    assert!(app.show_menu);
+    assert_eq!(app.menu_index, 0);
+
+    // Select a shape first? No, test that ArrowDown / J move menu_index without changing tool.
+    send_key(
+        &mut app,
+        &mut t,
+        egui::Key::ArrowDown,
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.menu_index, 1);
+    send_key(&mut app, &mut t, egui::Key::J, egui::Modifiers::NONE);
+    assert_eq!(app.menu_index, 2);
+    send_key(&mut app, &mut t, egui::Key::K, egui::Modifiers::NONE);
+    assert_eq!(app.menu_index, 1);
+
+    // Jump to End (Quit = 10), then Up to Shortcuts (9), press Enter -> opens shortcuts and closes menu.
+    send_key(&mut app, &mut t, egui::Key::End, egui::Modifiers::NONE);
+    assert_eq!(app.menu_index, 10);
+    send_key(&mut app, &mut t, egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(app.menu_index, 9);
+    send_key(&mut app, &mut t, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!app.show_menu);
+    assert!(app.show_shortcuts);
+
+    // Escape closes shortcuts modal.
+    send_key(&mut app, &mut t, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!app.show_shortcuts);
+
+    // 2. F10 opens Main Menu, ArrowRight switches to Page Menu, End selects "+ New Page", Enter creates Page 2.
+    send_key(&mut app, &mut t, egui::Key::F10, egui::Modifiers::NONE);
+    assert!(app.show_menu);
+    send_key(
+        &mut app,
+        &mut t,
+        egui::Key::ArrowRight,
+        egui::Modifiers::NONE,
+    );
+    assert!(!app.show_menu);
+    assert!(app.show_page_menu);
+    assert_eq!(app.doc.pages.len(), 1);
+    send_key(&mut app, &mut t, egui::Key::End, egui::Modifiers::NONE);
+    assert_eq!(app.page_menu_index, 1);
+    send_key(&mut app, &mut t, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!app.show_page_menu);
+    assert_eq!(app.doc.pages.len(), 2);
+    let page2_id = app.doc.pages[1].id.clone();
+    assert_eq!(app.doc.active_page_id, page2_id);
+
+    // Alt+P opens Page Menu, Home selects Page 1, Enter switches back to Page 1.
+    send_key(&mut app, &mut t, egui::Key::P, egui::Modifiers::ALT);
+    assert!(app.show_page_menu);
+    send_key(&mut app, &mut t, egui::Key::Home, egui::Modifiers::NONE);
+    send_key(&mut app, &mut t, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!app.show_page_menu);
+    assert_eq!(app.doc.active_page_id, app.doc.pages[0].id);
+
+    // 3. Unsaved Changes modal supports ArrowLeft/ArrowRight + Enter / Escape.
+    app.pending_close_confirm = true;
+    app.quit_confirm_index = 0;
+    send_key(
+        &mut app,
+        &mut t,
+        egui::Key::ArrowRight,
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.quit_confirm_index, 1);
+    send_key(
+        &mut app,
+        &mut t,
+        egui::Key::ArrowRight,
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.quit_confirm_index, 2);
+    send_key(&mut app, &mut t, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!app.pending_close_confirm);
+}

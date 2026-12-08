@@ -37,6 +37,8 @@ A fast, native Rust infinite-canvas and diagramming app inspired by [tldraw](htt
 | Group / Ungroup / Lock | `Ctrl+G` / `Ctrl+Shift+G` / `Ctrl+L` |
 | Bring Forward / Send Backward / Front / Back | `]` / `[` / `Shift+]` / `Shift+[` |
 | Save / Save As / Open / New | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` / `Ctrl+N` |
+| Insert Image / Export PNG / Export SVG | `Ctrl+I` / `Ctrl+E` / `Ctrl+Shift+E` |
+| Open Menu / Pages Menu | `F10` / `Alt+M` / `Ctrl+K` and `Alt+P` |
 | Shortcuts Overlay | `?` / `F1` |
 | Quit (asks if unsaved) | `Ctrl+Q` |
 

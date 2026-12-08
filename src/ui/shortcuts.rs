@@ -1,8 +1,9 @@
-use egui::Key;
+use egui::{Key, ViewportCommand};
 
 use crate::model::geometry::{reorder_z, ZOrderOp};
-use crate::model::GeoKind;
+use crate::model::{new_id, GeoKind, Page};
 
+use super::panels::{execute_main_menu_action, GEO_PICKER_KINDS, MAIN_MENU_ITEMS};
 use super::OmadrawApp;
 
 /// Active interactive canvas tool.
@@ -212,6 +213,31 @@ pub const SHORTCUT_DOCS: &[ShortcutDoc] = &[
         action_key: "file.quit",
         keys: "Ctrl+Q",
     },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "file.menu",
+        keys: "F10 / Alt+M / Ctrl+K",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "page.menu",
+        keys: "Alt+P",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "file.insert_image",
+        keys: "Ctrl+I",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "file.export_png",
+        keys: "Ctrl+E",
+    },
+    ShortcutDoc {
+        section_key: "shortcuts.section.edit",
+        action_key: "file.export_svg",
+        keys: "Ctrl+Shift+E",
+    },
 ];
 
 /// Processes global and single-key shortcuts for `OmadrawApp`.
@@ -223,8 +249,15 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
         alt,
         escape,
         f1,
+        f2,
+        f10,
+        enter,
+        tab,
+        home,
+        end,
         question_text,
         space_down,
+        space_pressed,
         q_pressed,
         z_pressed,
         y_pressed,
@@ -237,6 +270,14 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
         a_pressed,
         g_pressed,
         l_pressed,
+        m_pressed,
+        p_pressed,
+        k_pressed,
+        i_pressed,
+        e_pressed,
+        j_pressed,
+        r_pressed,
+        h_pressed,
         del_pressed,
         plus_pressed,
         minus_pressed,
@@ -266,8 +307,15 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
             m.alt,
             i.key_pressed(Key::Escape),
             i.key_pressed(Key::F1),
+            i.key_pressed(Key::F2),
+            i.key_pressed(Key::F10),
+            i.key_pressed(Key::Enter),
+            i.key_pressed(Key::Tab),
+            i.key_pressed(Key::Home),
+            i.key_pressed(Key::End),
             q_text,
             i.key_down(Key::Space),
+            i.key_pressed(Key::Space),
             i.key_pressed(Key::Q),
             i.key_pressed(Key::Z),
             i.key_pressed(Key::Y),
@@ -280,6 +328,14 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
             i.key_pressed(Key::A),
             i.key_pressed(Key::G),
             i.key_pressed(Key::L),
+            i.key_pressed(Key::M),
+            i.key_pressed(Key::P),
+            i.key_pressed(Key::K),
+            i.key_pressed(Key::I),
+            i.key_pressed(Key::E),
+            i.key_pressed(Key::J),
+            i.key_pressed(Key::R),
+            i.key_pressed(Key::H),
             i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
             i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
             i.key_pressed(Key::Minus),
@@ -300,17 +356,216 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
         )
     });
 
-    app.space_panning = !text_focused && space_down;
+    app.space_panning = !text_focused
+        && !app.pending_close_confirm
+        && !app.show_menu
+        && !app.show_page_menu
+        && !app.show_shortcuts
+        && space_down;
 
-    if escape {
-        if app.pending_close_confirm {
+    // 1. Global menu/palette toggles (Alt+M, Alt+P, F10, Ctrl+K)
+    if (!text_focused && f10) || (alt && !cmd && m_pressed) || (cmd && !alt && k_pressed) {
+        toggle_main_menu(app);
+        return;
+    }
+    if alt && !cmd && p_pressed {
+        toggle_page_menu(app);
+        return;
+    }
+
+    // 2. Unsaved changes modal captures keyboard exclusively.
+    if app.pending_close_confirm {
+        if escape || (!cmd && !alt && c_pressed) {
             app.pending_close_confirm = false;
             return;
         }
-        if app.show_shortcuts {
-            app.show_shortcuts = false;
+        if arrow_left || (!cmd && !alt && h_pressed) || (tab && shift) {
+            app.quit_confirm_index = (app.quit_confirm_index + 2) % 3;
             return;
         }
+        if arrow_right || (!cmd && !alt && l_pressed) || (tab && !shift) {
+            app.quit_confirm_index = (app.quit_confirm_index + 1) % 3;
+            return;
+        }
+        if !cmd && !alt && s_pressed {
+            app.pending_close_confirm = false;
+            app.trigger_save_and_quit(ctx);
+            return;
+        }
+        if !cmd && !alt && d_pressed {
+            app.pending_close_confirm = false;
+            app.allow_close_once = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if enter || space_pressed {
+            match app.quit_confirm_index.min(2) {
+                0 => {
+                    app.pending_close_confirm = false;
+                    app.trigger_save_and_quit(ctx);
+                }
+                1 => {
+                    app.pending_close_confirm = false;
+                    app.allow_close_once = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                _ => {
+                    app.pending_close_confirm = false;
+                }
+            }
+            return;
+        }
+        return;
+    }
+
+    // 3. Main Menu keyboard control.
+    if app.show_menu && !text_focused {
+        let len = MAIN_MENU_ITEMS.len();
+        if escape {
+            app.show_menu = false;
+            return;
+        }
+        if arrow_down || (!cmd && !alt && j_pressed) || (tab && !shift) {
+            app.menu_index = (app.menu_index + 1) % len;
+            return;
+        }
+        if arrow_up || (!cmd && !alt && k_pressed) || (tab && shift) {
+            app.menu_index = (app.menu_index + len - 1) % len;
+            return;
+        }
+        if home {
+            app.menu_index = 0;
+            return;
+        }
+        if end {
+            app.menu_index = len - 1;
+            return;
+        }
+        if arrow_right {
+            toggle_page_menu(app);
+            return;
+        }
+        if enter || space_pressed {
+            let idx = app.menu_index.min(len - 1);
+            let action = MAIN_MENU_ITEMS[idx].action;
+            app.show_menu = false;
+            execute_main_menu_action(app, ctx, action);
+            return;
+        }
+        return;
+    }
+
+    // 4. Page Menu keyboard control.
+    if app.show_page_menu {
+        if app.page_rename_buf.is_some() {
+            if escape {
+                app.page_rename_buf = None;
+                app.page_rename_focus = false;
+            }
+            return;
+        }
+        let total = app.doc.pages.len() + 1;
+        if escape {
+            app.show_page_menu = false;
+            return;
+        }
+        if arrow_down || (!cmd && !alt && j_pressed) || (tab && !shift) {
+            app.page_menu_index = (app.page_menu_index + 1) % total;
+            return;
+        }
+        if arrow_up || (!cmd && !alt && k_pressed) || (tab && shift) {
+            app.page_menu_index = (app.page_menu_index + total - 1) % total;
+            return;
+        }
+        if home {
+            app.page_menu_index = 0;
+            return;
+        }
+        if end {
+            app.page_menu_index = total - 1;
+            return;
+        }
+        if arrow_left {
+            toggle_main_menu(app);
+            return;
+        }
+        if enter || space_pressed {
+            let idx = app.page_menu_index.min(total - 1);
+            if idx < app.doc.pages.len() {
+                app.doc.active_page_id = app.doc.pages[idx].id.clone();
+                app.selected_ids.clear();
+                app.show_page_menu = false;
+            } else {
+                app.history.record(&app.doc);
+                let n = (app.doc.pages.len() + 1).to_string();
+                let name = app.translator.tr_args("page.default_name", &[&n]);
+                let new_page = Page::new(new_id("page"), name);
+                app.doc.active_page_id = new_page.id.clone();
+                app.doc.pages.push(new_page);
+                app.selected_ids.clear();
+                app.show_page_menu = false;
+            }
+            return;
+        }
+        if (f2 || (!cmd && !alt && r_pressed)) && app.page_menu_index < app.doc.pages.len() {
+            let p = &app.doc.pages[app.page_menu_index];
+            app.page_rename_buf = Some((p.id.clone(), p.name.clone()));
+            app.page_rename_focus = true;
+            return;
+        }
+        if del_pressed && app.doc.pages.len() > 1 && app.page_menu_index < app.doc.pages.len() {
+            let pid = app.doc.pages[app.page_menu_index].id.clone();
+            app.history.record(&app.doc);
+            app.doc.pages.retain(|p| p.id != pid);
+            if app.doc.active_page_id == pid {
+                if let Some(first) = app.doc.pages.first() {
+                    app.doc.active_page_id = first.id.clone();
+                }
+            }
+            app.selected_ids.clear();
+            let max_idx = app.doc.pages.len();
+            if app.page_menu_index > max_idx {
+                app.page_menu_index = max_idx;
+            }
+            return;
+        }
+        return;
+    }
+
+    // 5. Geo shape picker keyboard control.
+    if app.show_geo_picker && !text_focused {
+        let len = GEO_PICKER_KINDS.len();
+        if escape {
+            app.show_geo_picker = false;
+            return;
+        }
+        if arrow_left || (!cmd && !alt && h_pressed) || (tab && shift) {
+            app.geo_picker_index = (app.geo_picker_index + len - 1) % len;
+            return;
+        }
+        if arrow_right || (!cmd && !alt && l_pressed) || (tab && !shift) {
+            app.geo_picker_index = (app.geo_picker_index + 1) % len;
+            return;
+        }
+        if enter || space_pressed {
+            let idx = app.geo_picker_index.min(len - 1);
+            let geo = GEO_PICKER_KINDS[idx].0;
+            app.last_geo = geo;
+            app.tool = Tool::Geo(geo);
+            app.show_geo_picker = false;
+            return;
+        }
+    }
+
+    // 6. Shortcuts modal blocks canvas single-key shortcuts while open.
+    if app.show_shortcuts {
+        if escape || f1 || (!text_focused && question_text) {
+            app.show_shortcuts = false;
+        }
+        return;
+    }
+
+    if escape {
         if app.pending_comment.is_some() {
             app.pending_comment = None;
             return;
@@ -354,6 +609,18 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
         }
         if n_pressed {
             app.new_document();
+            return;
+        }
+        if i_pressed {
+            app.trigger_insert_image(ctx);
+            return;
+        }
+        if e_pressed {
+            if shift {
+                app.trigger_export_svg(ctx);
+            } else {
+                app.trigger_export_png(ctx);
+            }
             return;
         }
         if !text_focused {
@@ -546,10 +813,20 @@ fn apply_single_key(app: &mut OmadrawApp, ch: char) {
 pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
     let trimmed = token.trim();
     match trimmed.to_ascii_lowercase().as_str() {
+        "menu" | "f10" | "alt+m" | "ctrl+k" => toggle_main_menu(app),
+        "pages" | "alt+p" => toggle_page_menu(app),
         "?" | "f1" | "question" => app.show_shortcuts = !app.show_shortcuts,
         "escape" | "esc" => {
             if app.pending_close_confirm {
                 app.pending_close_confirm = false;
+            } else if app.show_menu {
+                app.show_menu = false;
+            } else if app.show_page_menu {
+                app.show_page_menu = false;
+                app.page_rename_buf = None;
+                app.page_rename_focus = false;
+            } else if app.show_geo_picker {
+                app.show_geo_picker = false;
             } else if app.show_shortcuts {
                 app.show_shortcuts = false;
             } else if app.pending_comment.is_some() {
@@ -583,6 +860,33 @@ pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
             }
         }
         _ => {}
+    }
+}
+
+fn toggle_main_menu(app: &mut OmadrawApp) {
+    app.show_menu = !app.show_menu;
+    app.show_page_menu = false;
+    app.show_geo_picker = false;
+    app.page_rename_buf = None;
+    app.page_rename_focus = false;
+    if app.show_menu {
+        app.menu_index = 0;
+    }
+}
+
+fn toggle_page_menu(app: &mut OmadrawApp) {
+    app.show_page_menu = !app.show_page_menu;
+    app.show_menu = false;
+    app.show_geo_picker = false;
+    app.page_rename_buf = None;
+    app.page_rename_focus = false;
+    if app.show_page_menu {
+        app.page_menu_index = app
+            .doc
+            .pages
+            .iter()
+            .position(|p| p.id == app.doc.active_page_id)
+            .unwrap_or(0);
     }
 }
 

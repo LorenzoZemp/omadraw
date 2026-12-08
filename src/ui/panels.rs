@@ -111,25 +111,173 @@ fn chip_radius(snap: &ThemeSnapshot) -> CornerRadius {
     CornerRadius::same(snap.radius.min(6))
 }
 
-fn menu_item(ui: &mut egui::Ui, snap: &ThemeSnapshot, label: String, shortcut: &str) -> bool {
-    ui.horizontal(|ui| {
-        let clicked = ui
-            .add(
-                Button::new(RichText::new(label).color(snap.foreground()))
-                    .frame(false)
-                    .corner_radius(chip_radius(snap)),
-            )
-            .clicked();
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(shortcut)
-                    .size(11.0)
-                    .color(snap.readable_muted()),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MainMenuAction {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    InsertImage,
+    ExportPng,
+    ExportSvg,
+    Undo,
+    Redo,
+    Shortcuts,
+    Quit,
+}
+
+pub(crate) struct MainMenuItem {
+    pub label_key: &'static str,
+    pub shortcut: &'static str,
+    pub action: MainMenuAction,
+    pub separator_before: bool,
+}
+
+pub(crate) const MAIN_MENU_ITEMS: &[MainMenuItem] = &[
+    MainMenuItem {
+        label_key: "file.new",
+        shortcut: "Ctrl+N",
+        action: MainMenuAction::New,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "file.open",
+        shortcut: "Ctrl+O",
+        action: MainMenuAction::Open,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "file.save",
+        shortcut: "Ctrl+S",
+        action: MainMenuAction::Save,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "file.save_as",
+        shortcut: "Ctrl+Shift+S",
+        action: MainMenuAction::SaveAs,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "file.insert_image",
+        shortcut: "Ctrl+I",
+        action: MainMenuAction::InsertImage,
+        separator_before: true,
+    },
+    MainMenuItem {
+        label_key: "file.export_png",
+        shortcut: "Ctrl+E",
+        action: MainMenuAction::ExportPng,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "file.export_svg",
+        shortcut: "Ctrl+Shift+E",
+        action: MainMenuAction::ExportSvg,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "edit.undo",
+        shortcut: "Ctrl+Z",
+        action: MainMenuAction::Undo,
+        separator_before: true,
+    },
+    MainMenuItem {
+        label_key: "edit.redo",
+        shortcut: "Ctrl+Shift+Z",
+        action: MainMenuAction::Redo,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "shortcuts.title",
+        shortcut: "?",
+        action: MainMenuAction::Shortcuts,
+        separator_before: false,
+    },
+    MainMenuItem {
+        label_key: "file.quit",
+        shortcut: "Ctrl+Q",
+        action: MainMenuAction::Quit,
+        separator_before: true,
+    },
+];
+
+pub(crate) const GEO_PICKER_KINDS: &[(GeoKind, &str)] = &[
+    (GeoKind::Rectangle, "tool.rectangle"),
+    (GeoKind::Ellipse, "tool.ellipse"),
+    (GeoKind::Diamond, "tool.diamond"),
+    (GeoKind::Triangle, "tool.triangle"),
+    (GeoKind::Pill, "tool.pill"),
+    (GeoKind::Cloud, "tool.cloud"),
+    (GeoKind::Star, "tool.star"),
+];
+
+pub(crate) fn execute_main_menu_action(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    action: MainMenuAction,
+) {
+    match action {
+        MainMenuAction::New => app.new_document(),
+        MainMenuAction::Open => app.trigger_open(ctx),
+        MainMenuAction::Save => app.trigger_save(ctx),
+        MainMenuAction::SaveAs => app.trigger_save_as(ctx),
+        MainMenuAction::InsertImage => app.trigger_insert_image(ctx),
+        MainMenuAction::ExportPng => app.trigger_export_png(ctx),
+        MainMenuAction::ExportSvg => app.trigger_export_svg(ctx),
+        MainMenuAction::Undo => app.undo(),
+        MainMenuAction::Redo => app.redo(),
+        MainMenuAction::Shortcuts => app.show_shortcuts = true,
+        MainMenuAction::Quit => app.request_quit(ctx),
+    }
+}
+
+fn menu_item(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    label: String,
+    shortcut: &str,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(185.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let cr = chip_radius(snap);
+    let highlighted = selected || resp.hovered();
+    if highlighted {
+        ui.painter().rect_filled(rect, cr, snap.selection());
+        if selected {
+            ui.painter().rect_stroke(
+                rect,
+                cr,
+                Stroke::new(1.0_f32, snap.accent()),
+                StrokeKind::Inside,
             );
-        });
-        clicked
-    })
-    .inner
+        }
+    }
+
+    let fg = snap.foreground();
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(label, FontId::proportional(13.0), fg);
+    let label_pos = Pos2::new(
+        rect.min.x + 8.0,
+        rect.center().y - label_galley.size().y * 0.5,
+    );
+    ui.painter().galley(label_pos, label_galley, fg);
+
+    if !shortcut.is_empty() {
+        let sc_col = snap.readable_muted();
+        let sc_galley =
+            ui.painter()
+                .layout_no_wrap(shortcut.to_string(), FontId::proportional(11.0), sc_col);
+        let sc_pos = Pos2::new(
+            rect.max.x - 8.0 - sc_galley.size().x,
+            rect.center().y - sc_galley.size().y * 0.5,
+        );
+        ui.painter().galley(sc_pos, sc_galley, sc_col);
+    }
+
+    resp
 }
 
 pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot, rtl: bool) {
@@ -162,10 +310,13 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                             )
                             .corner_radius(chip_radius(snap)),
                         )
+                        .on_hover_text(format!("{} (F10 / Alt+M)", app.t("file.menu")))
                         .clicked()
                     {
                         app.show_menu = !app.show_menu;
                         app.show_page_menu = false;
+                        app.show_geo_picker = false;
+                        app.menu_index = 0;
                     }
 
                     ui.separator();
@@ -184,10 +335,20 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                             )
                             .corner_radius(chip_radius(snap)),
                         )
+                        .on_hover_text(format!("{} (Alt+P)", app.t("page.menu")))
                         .clicked()
                     {
                         app.show_page_menu = !app.show_page_menu;
                         app.show_menu = false;
+                        app.show_geo_picker = false;
+                        if app.show_page_menu {
+                            app.page_menu_index = app
+                                .doc
+                                .pages
+                                .iter()
+                                .position(|p| p.id == app.doc.active_page_id)
+                                .unwrap_or(0);
+                        }
                     }
 
                     ui.separator();
@@ -235,54 +396,32 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
-                    ui.set_min_width(185.0);
+                    ui.set_min_width(210.0);
                     ui.vertical(|ui| {
-                        if menu_item(ui, snap, app.t("file.new"), "Ctrl+N") {
-                            app.new_document();
-                            app.show_menu = false;
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut activated: Option<MainMenuAction> = None;
+                        let sel_idx = app.menu_index.min(MAIN_MENU_ITEMS.len() - 1);
+                        for (idx, item) in MAIN_MENU_ITEMS.iter().enumerate() {
+                            if item.separator_before {
+                                ui.separator();
+                            }
+                            let resp = menu_item(
+                                ui,
+                                snap,
+                                app.t(item.label_key),
+                                item.shortcut,
+                                idx == sel_idx,
+                            );
+                            if resp.hovered() {
+                                app.menu_index = idx;
+                            }
+                            if resp.clicked() {
+                                activated = Some(item.action);
+                            }
                         }
-                        if menu_item(ui, snap, app.t("file.open"), "Ctrl+O") {
-                            app.trigger_open(ctx);
+                        if let Some(action) = activated {
                             app.show_menu = false;
-                        }
-                        if menu_item(ui, snap, app.t("file.save"), "Ctrl+S") {
-                            app.trigger_save(ctx);
-                            app.show_menu = false;
-                        }
-                        if menu_item(ui, snap, app.t("file.save_as"), "Ctrl+Shift+S") {
-                            app.trigger_save_as(ctx);
-                            app.show_menu = false;
-                        }
-                        ui.separator();
-                        if menu_item(ui, snap, app.t("file.insert_image"), "") {
-                            app.trigger_insert_image(ctx);
-                            app.show_menu = false;
-                        }
-                        if menu_item(ui, snap, app.t("file.export_png"), "") {
-                            app.trigger_export_png(ctx);
-                            app.show_menu = false;
-                        }
-                        if menu_item(ui, snap, app.t("file.export_svg"), "") {
-                            app.trigger_export_svg(ctx);
-                            app.show_menu = false;
-                        }
-                        ui.separator();
-                        if menu_item(ui, snap, app.t("edit.undo"), "Ctrl+Z") {
-                            app.undo();
-                            app.show_menu = false;
-                        }
-                        if menu_item(ui, snap, app.t("edit.redo"), "Ctrl+Shift+Z") {
-                            app.redo();
-                            app.show_menu = false;
-                        }
-                        if menu_item(ui, snap, app.t("shortcuts.title"), "?") {
-                            app.show_shortcuts = true;
-                            app.show_menu = false;
-                        }
-                        ui.separator();
-                        if menu_item(ui, snap, app.t("file.quit"), "Q") {
-                            app.show_menu = false;
-                            app.request_quit(ctx);
+                            execute_main_menu_action(app, ctx, action);
                         }
                     });
                 });
@@ -315,8 +454,9 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                     let mut commit_rename: Option<(String, String)> = None;
                     let mut delete_page: Option<String> = None;
 
-                    for (pid, pname) in &pages {
+                    for (idx, (pid, pname)) in pages.iter().enumerate() {
                         let is_active = *pid == active_id;
+                        let is_kb_focused = app.page_menu_index == idx;
                         let display_pname = app.display_str(pname);
                         let is_renaming = app
                             .page_rename_buf
@@ -326,8 +466,11 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                             if is_renaming {
                                 if let Some((_, ref mut buf)) = app.page_rename_buf {
                                     let r = ui.add(TextEdit::singleline(buf).desired_width(120.0));
-                                    if r.lost_focus()
-                                        || ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                    if app.page_rename_focus {
+                                        r.request_focus();
+                                        app.page_rename_focus = false;
+                                    } else if ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                        || r.lost_focus()
                                     {
                                         commit_rename = Some((pid.clone(), buf.clone()));
                                     }
@@ -335,7 +478,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                                 return;
                             }
 
-                            let btn =
+                            let mut btn =
                                 Button::new(RichText::new(display_pname).color(if is_active {
                                     snap.accent_foreground()
                                 } else {
@@ -343,18 +486,36 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                                 }))
                                 .fill(if is_active {
                                     snap.accent()
+                                } else if is_kb_focused {
+                                    snap.selection()
                                 } else {
                                     snap.surface_bg()
                                 })
                                 .corner_radius(chip_radius(snap));
+                            if is_kb_focused && !is_active {
+                                btn = btn.stroke(Stroke::new(1.0_f32, snap.accent()));
+                            }
 
-                            if ui.add(btn).clicked() {
+                            let resp = ui.add(btn);
+                            if resp.hovered() {
+                                app.page_menu_index = idx;
+                            }
+                            if resp.clicked() {
                                 switch_page = Some(pid.clone());
                             }
-                            if ui.small_button("✎").clicked() {
+                            if ui
+                                .small_button("✎")
+                                .on_hover_text(format!("{} (F2 / R)", app.t("page.rename")))
+                                .clicked()
+                            {
                                 start_rename = Some((pid.clone(), pname.clone()));
                             }
-                            if pages.len() > 1 && ui.small_button("×").clicked() {
+                            if pages.len() > 1
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text(format!("{} (Del)", app.t("page.delete")))
+                                    .clicked()
+                            {
                                 delete_page = Some(pid.clone());
                             }
                         });
@@ -367,6 +528,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                     }
                     if let Some(pair) = start_rename {
                         app.page_rename_buf = Some(pair);
+                        app.page_rename_focus = true;
                     }
                     if let Some((pid, raw_name)) = commit_rename {
                         let new_name = raw_name.trim().to_string();
@@ -377,6 +539,7 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                             }
                         }
                         app.page_rename_buf = None;
+                        app.page_rename_focus = false;
                     }
                     if let Some(pid) = delete_page {
                         app.history.record(&app.doc);
@@ -387,15 +550,30 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                             }
                         }
                         app.selected_ids.clear();
+                        let max_idx = app.doc.pages.len();
+                        if app.page_menu_index > max_idx {
+                            app.page_menu_index = max_idx;
+                        }
                     }
                     ui.separator();
-                    if ui
-                        .button(
-                            RichText::new(format!("+ {}", app.t("page.new")))
-                                .color(snap.foreground()),
-                        )
-                        .clicked()
-                    {
+                    let new_page_focused = app.page_menu_index == pages.len();
+                    let mut new_btn = Button::new(
+                        RichText::new(format!("+ {}", app.t("page.new"))).color(snap.foreground()),
+                    )
+                    .fill(if new_page_focused {
+                        snap.selection()
+                    } else {
+                        snap.surface_bg()
+                    })
+                    .corner_radius(chip_radius(snap));
+                    if new_page_focused {
+                        new_btn = new_btn.stroke(Stroke::new(1.0_f32, snap.accent()));
+                    }
+                    let new_resp = ui.add(new_btn);
+                    if new_resp.hovered() {
+                        app.page_menu_index = pages.len();
+                    }
+                    if new_resp.clicked() {
                         app.history.record(&app.doc);
                         let n = (app.doc.pages.len() + 1).to_string();
                         let name = app.translator.tr_args("page.default_name", &[&n]);
@@ -660,17 +838,32 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (geo, key) in [
-                            (GeoKind::Rectangle, "tool.rectangle"),
-                            (GeoKind::Ellipse, "tool.ellipse"),
-                            (GeoKind::Diamond, "tool.diamond"),
-                            (GeoKind::Triangle, "tool.triangle"),
-                            (GeoKind::Pill, "tool.pill"),
-                            (GeoKind::Cloud, "tool.cloud"),
-                            (GeoKind::Star, "tool.star"),
-                        ] {
+                        let sel_geo_idx = app.geo_picker_index.min(GEO_PICKER_KINDS.len() - 1);
+                        for (idx, (geo, key)) in GEO_PICKER_KINDS.iter().copied().enumerate() {
                             let active = app.tool == Tool::Geo(geo);
-                            if style_chip(ui, snap, &app.t(key), active).clicked() {
+                            let focused = idx == sel_geo_idx;
+                            let text = RichText::new(app.t(key)).size(11.5).color(if active {
+                                snap.accent_foreground()
+                            } else {
+                                snap.foreground()
+                            });
+                            let mut btn = Button::new(text)
+                                .fill(if active {
+                                    snap.accent()
+                                } else if focused {
+                                    snap.selection()
+                                } else {
+                                    snap.background()
+                                })
+                                .corner_radius(CornerRadius::same(snap.radius.min(4)));
+                            if focused && !active {
+                                btn = btn.stroke(Stroke::new(1.0_f32, snap.accent()));
+                            }
+                            let resp = ui.add(btn);
+                            if resp.hovered() {
+                                app.geo_picker_index = idx;
+                            }
+                            if resp.clicked() {
                                 app.last_geo = geo;
                                 app.tool = Tool::Geo(geo);
                                 app.show_geo_picker = false;
@@ -715,9 +908,21 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
                         if resp.clicked() {
                             if matches!(t, Tool::Geo(_)) && matches!(app.tool, Tool::Geo(_)) {
                                 app.show_geo_picker = !app.show_geo_picker;
+                                if app.show_geo_picker {
+                                    app.geo_picker_index = GEO_PICKER_KINDS
+                                        .iter()
+                                        .position(|(g, _)| *g == app.last_geo)
+                                        .unwrap_or(0);
+                                }
                             } else {
                                 app.tool = t;
                                 app.show_geo_picker = matches!(t, Tool::Geo(_));
+                                if app.show_geo_picker {
+                                    app.geo_picker_index = GEO_PICKER_KINDS
+                                        .iter()
+                                        .position(|(g, _)| *g == app.last_geo)
+                                        .unwrap_or(0);
+                                }
                             }
                         }
                     }
@@ -1598,46 +1803,80 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(app.t("quit.save"))
-                                        .color(snap.accent_foreground()),
-                                )
-                                .fill(snap.accent())
-                                .corner_radius(chip_radius(snap)),
+                        let focus_idx = app.quit_confirm_index.min(2);
+                        let save_resp = ui.add(
+                            Button::new(
+                                RichText::new(format!("{} (S)", app.t("quit.save")))
+                                    .color(snap.accent_foreground()),
                             )
-                            .clicked()
-                        {
+                            .fill(snap.accent())
+                            .stroke(Stroke::new(
+                                if focus_idx == 0 { 2.0_f32 } else { 0.0_f32 },
+                                snap.foreground(),
+                            ))
+                            .corner_radius(chip_radius(snap)),
+                        );
+                        if save_resp.hovered() {
+                            app.quit_confirm_index = 0;
+                        }
+                        if save_resp.clicked() {
                             app.pending_close_confirm = false;
                             app.trigger_save_and_quit(ctx);
                         }
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(app.t("quit.discard")).color(snap.foreground()),
-                                )
-                                .fill(snap.background())
-                                .stroke(Stroke::new(1.0_f32, snap.palette_color(PaletteColor::Red)))
-                                .corner_radius(chip_radius(snap)),
+
+                        let discard_resp = ui.add(
+                            Button::new(
+                                RichText::new(format!("{} (D)", app.t("quit.discard")))
+                                    .color(snap.foreground()),
                             )
-                            .clicked()
-                        {
+                            .fill(if focus_idx == 1 {
+                                snap.selection()
+                            } else {
+                                snap.background()
+                            })
+                            .stroke(Stroke::new(
+                                if focus_idx == 1 { 1.5_f32 } else { 1.0_f32 },
+                                if focus_idx == 1 {
+                                    snap.accent()
+                                } else {
+                                    snap.palette_color(PaletteColor::Red)
+                                },
+                            ))
+                            .corner_radius(chip_radius(snap)),
+                        );
+                        if discard_resp.hovered() {
+                            app.quit_confirm_index = 1;
+                        }
+                        if discard_resp.clicked() {
                             app.pending_close_confirm = false;
                             app.allow_close_once = true;
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(app.t("quit.cancel")).color(snap.foreground()),
-                                )
-                                .fill(snap.background())
-                                .stroke(Stroke::new(1.0_f32, snap.surface_border()))
-                                .corner_radius(chip_radius(snap)),
+
+                        let cancel_resp = ui.add(
+                            Button::new(
+                                RichText::new(format!("{} (Esc)", app.t("quit.cancel")))
+                                    .color(snap.foreground()),
                             )
-                            .clicked()
-                        {
+                            .fill(if focus_idx == 2 {
+                                snap.selection()
+                            } else {
+                                snap.background()
+                            })
+                            .stroke(Stroke::new(
+                                if focus_idx == 2 { 1.5_f32 } else { 1.0_f32 },
+                                if focus_idx == 2 {
+                                    snap.accent()
+                                } else {
+                                    snap.surface_border()
+                                },
+                            ))
+                            .corner_radius(chip_radius(snap)),
+                        );
+                        if cancel_resp.hovered() {
+                            app.quit_confirm_index = 2;
+                        }
+                        if cancel_resp.clicked() {
                             app.pending_close_confirm = false;
                         }
                     });

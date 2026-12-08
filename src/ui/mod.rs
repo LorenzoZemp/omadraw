@@ -187,6 +187,11 @@ pub struct OmadrawApp {
     pub show_menu: bool,
     pub show_page_menu: bool,
     pub page_rename_buf: Option<(String, String)>,
+    pub page_rename_focus: bool,
+    pub menu_index: usize,
+    pub page_menu_index: usize,
+    pub quit_confirm_index: usize,
+    pub geo_picker_index: usize,
 
     pub pending_close_confirm: bool,
     pub allow_close_once: bool,
@@ -275,6 +280,11 @@ impl OmadrawApp {
             show_menu: false,
             show_page_menu: false,
             page_rename_buf: None,
+            page_rename_focus: false,
+            menu_index: 0,
+            page_menu_index: 0,
+            quit_confirm_index: 0,
+            geo_picker_index: 0,
             pending_close_confirm: false,
             allow_close_once: false,
             space_panning: false,
@@ -1201,7 +1211,8 @@ impl OmadrawApp {
 
         let text_focused = self.inline_editor.is_some()
             || self.pending_comment.is_some()
-            || ctx.memory(|m| m.focused().is_some());
+            || self.page_rename_buf.is_some()
+            || ctx.wants_keyboard_input();
         handle_keyboard_shortcuts(self, ctx, text_focused);
 
         let rtl = self.translator.is_rtl();
@@ -1691,6 +1702,11 @@ impl OmadrawApp {
     }
 
     fn start_primary_press(&mut self, ctx: &egui::Context, vp: ViewportTransform, pos: Pos2) {
+        self.show_menu = false;
+        self.show_page_menu = false;
+        self.show_geo_picker = false;
+        self.page_rename_buf = None;
+        self.page_rename_focus = false;
         let world = vp.screen_to_world(pos);
         if self.space_panning || self.tool == Tool::Hand {
             let cam = self.doc.active_page().map(|p| p.camera).unwrap_or_default();
