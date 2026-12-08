@@ -118,6 +118,7 @@ pub struct RenderOptions<'a> {
     pub draft_shape: Option<&'a Shape>,
     pub selected_comment_id: Option<&'a str>,
     pub rtl_ui: bool,
+    pub minimap_bottom_clearance: f32,
 }
 
 impl<'a> Default for RenderOptions<'a> {
@@ -138,6 +139,7 @@ impl<'a> Default for RenderOptions<'a> {
             draft_shape: None,
             selected_comment_id: None,
             rtl_ui: false,
+            minimap_bottom_clearance: 62.0,
         }
     }
 }
@@ -354,7 +356,15 @@ pub fn paint_canvas(
 
     // 11. Corner minimap
     if opts.show_minimap {
-        paint_minimap(&clipped, canvas_rect, vp, page, theme, opts.rtl_ui);
+        paint_minimap(
+            &clipped,
+            canvas_rect,
+            vp,
+            page,
+            theme,
+            opts.rtl_ui,
+            opts.minimap_bottom_clearance,
+        );
     }
 }
 
@@ -1424,16 +1434,22 @@ fn paint_minimap(
     page: &Page,
     theme: &ThemeSnapshot,
     rtl_ui: bool,
+    bottom_clearance: f32,
 ) {
-    let map_w = 172.0;
-    let map_h = 112.0;
+    let compact = canvas_rect.width() < 760.0;
+    let map_w = if compact { 136.0 } else { 172.0 };
+    let map_h = if compact { 88.0 } else { 112.0 };
     let margin = 16.0;
+    let bottom_pad = bottom_clearance.max(60.0);
+    if canvas_rect.height() < bottom_pad + map_h + 72.0 || canvas_rect.width() < map_w + 48.0 {
+        return;
+    }
     let min_x = if rtl_ui {
         canvas_rect.right() - margin - map_w
     } else {
         canvas_rect.left() + margin
     };
-    let min_y = canvas_rect.bottom() - margin - map_h - 46.0;
+    let min_y = canvas_rect.bottom() - bottom_pad - map_h;
     let map_rect = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(map_w, map_h));
 
     let radius = CornerRadius::same(theme.radius.min(8));

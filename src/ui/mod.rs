@@ -192,6 +192,8 @@ pub struct OmadrawApp {
     pub page_menu_index: usize,
     pub quit_confirm_index: usize,
     pub geo_picker_index: usize,
+    pub style_panel_override: Option<bool>,
+    pub hud_rects: panels::HudRects,
 
     pub pending_close_confirm: bool,
     pub allow_close_once: bool,
@@ -285,6 +287,8 @@ impl OmadrawApp {
             page_menu_index: 0,
             quit_confirm_index: 0,
             geo_picker_index: 0,
+            style_panel_override: None,
+            hud_rects: panels::HudRects::default(),
             pending_close_confirm: false,
             allow_close_once: false,
             space_panning: false,
@@ -777,10 +781,17 @@ impl OmadrawApp {
     pub fn zoom_to_fit(&mut self) {
         let rect = self.last_canvas_rect;
         let rtl = self.translator.is_rtl();
-        let left_pad = if rtl { 255.0 } else { 44.0 };
-        let right_pad = if rtl { 44.0 } else { 255.0 };
+        let layout =
+            panels::HudLayout::compute(rect, self.show_comments, self.style_panel_override, rtl);
+        let style_pad = if layout.style_expanded && !layout.style_is_overlay {
+            255.0
+        } else {
+            44.0
+        };
+        let left_pad = if rtl { style_pad } else { 44.0 };
+        let right_pad = if rtl { 44.0 } else { style_pad };
         let safe_w = (rect.width() - left_pad - right_pad).max(320.0);
-        let safe_h = (rect.height() - 150.0).max(240.0);
+        let safe_h = (rect.height() - layout.bottom_clearance - 90.0).max(200.0);
         // Shift camera slightly away from the side inspector so shapes fit cleanly in view.
         let shift_x = (right_pad - left_pad) * 0.5;
         if let Some(page) = self.doc.active_page_mut() {
@@ -1216,10 +1227,17 @@ impl OmadrawApp {
         handle_keyboard_shortcuts(self, ctx, text_focused);
 
         let rtl = self.translator.is_rtl();
+        self.hud_rects = panels::HudRects::default();
+        let layout = panels::HudLayout::compute(
+            ctx.screen_rect(),
+            self.show_comments,
+            self.style_panel_override,
+            rtl,
+        );
 
         // Optional Comments Side Drawer
         if self.show_comments {
-            panels::show_comments_panel(self, ctx, &snap, rtl);
+            panels::show_comments_panel(self, ctx, &snap, &layout);
         }
 
         // Central Infinite Canvas
@@ -1275,6 +1293,7 @@ impl OmadrawApp {
                         draft_shape: draft.as_ref(),
                         selected_comment_id: self.selected_comment_id.as_deref(),
                         rtl_ui: rtl,
+                        minimap_bottom_clearance: layout.minimap_bottom_clearance,
                     };
                     paint_canvas(
                         ctx,
@@ -1315,13 +1334,20 @@ impl OmadrawApp {
         if let Some(vp) = canvas_vp {
             panels::show_comment_popovers(self, ctx, &snap, vp);
         }
-        panels::show_top_bar(self, ctx, &snap, rtl);
-        panels::show_style_inspector(self, ctx, &snap, rtl);
-        panels::show_bottom_dock(self, ctx, &snap);
-        panels::show_zoom_pill(self, ctx, &snap, rtl);
+        panels::show_top_bar(self, ctx, &snap, &layout);
+        panels::show_style_inspector(self, ctx, &snap, &layout);
+        panels::show_bottom_dock(self, ctx, &snap, &layout);
+        panels::show_zoom_pill(self, ctx, &snap, &layout);
 
         if let Some(toast) = &self.toast {
-            panels::show_toast(self, ctx, &snap, &toast.message.clone(), toast.is_error);
+            panels::show_toast(
+                self,
+                ctx,
+                &snap,
+                &layout,
+                &toast.message.clone(),
+                toast.is_error,
+            );
         }
         if self.show_shortcuts {
             panels::show_shortcuts_modal(self, ctx, &snap);

@@ -224,6 +224,11 @@ pub const SHORTCUT_DOCS: &[ShortcutDoc] = &[
         keys: "Alt+P",
     },
     ShortcutDoc {
+        section_key: "shortcuts.section.canvas",
+        action_key: "style.title",
+        keys: "Alt+S",
+    },
+    ShortcutDoc {
         section_key: "shortcuts.section.edit",
         action_key: "file.insert_image",
         keys: "Ctrl+I",
@@ -370,6 +375,17 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
     }
     if alt && !cmd && p_pressed {
         toggle_page_menu(app);
+        return;
+    }
+    if alt && !cmd && s_pressed {
+        let screen = ctx.screen_rect();
+        let layout = super::panels::HudLayout::compute(
+            screen,
+            app.show_comments,
+            app.style_panel_override,
+            app.translator.is_rtl(),
+        );
+        app.style_panel_override = Some(!layout.style_expanded);
         return;
     }
 
@@ -566,6 +582,18 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
     }
 
     if escape {
+        if let Some(true) = app.style_panel_override {
+            let layout = super::panels::HudLayout::compute(
+                ctx.screen_rect(),
+                app.show_comments,
+                app.style_panel_override,
+                app.translator.is_rtl(),
+            );
+            if layout.style_is_overlay {
+                app.style_panel_override = None;
+                return;
+            }
+        }
         if app.pending_comment.is_some() {
             app.pending_comment = None;
             return;
@@ -815,6 +843,9 @@ pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
     match trimmed.to_ascii_lowercase().as_str() {
         "menu" | "f10" | "alt+m" | "ctrl+k" => toggle_main_menu(app),
         "pages" | "alt+p" => toggle_page_menu(app),
+        "alt+s" | "style" => {
+            app.style_panel_override = Some(!app.style_panel_override.unwrap_or(false));
+        }
         "?" | "f1" | "question" => app.show_shortcuts = !app.show_shortcuts,
         "escape" | "esc" => {
             if app.pending_close_confirm {

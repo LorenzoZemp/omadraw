@@ -96,6 +96,136 @@ mod icons {
     pub fn send() -> &'static str {
         pick("\u{F048A}", ">")
     }
+
+    pub fn style() -> &'static str {
+        pick("\u{F03D8}", "Style")
+    }
+}
+
+/// Screen-space bounding boxes of persistent HUD panels from the last rendered frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HudRects {
+    pub top_bar: Option<Rect>,
+    pub style_panel: Option<Rect>,
+    pub tool_dock: Option<Rect>,
+    pub zoom_pill: Option<Rect>,
+    pub comments_panel: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBarTier {
+    Full,
+    Compact,
+    Narrow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDockMode {
+    CenteredLarge,
+    CornerMedium,
+    CenteredCompact,
+    TwoRowCompact,
+}
+
+/// Responsive layout decisions derived deterministically from viewport size and open drawers.
+#[derive(Debug, Clone, Copy)]
+pub struct HudLayout {
+    pub rtl: bool,
+    pub screen: Rect,
+    pub comments_width: f32,
+    pub avail_w: f32,
+    pub center_shift_x: f32,
+    pub top_bar_tier: TopBarTier,
+    pub top_bar_max_w: f32,
+    pub style_auto_expanded: bool,
+    pub style_expanded: bool,
+    pub style_is_overlay: bool,
+    pub style_compact_chip: bool,
+    pub zoom_compact: bool,
+    pub zoom_stacked_y: f32,
+    pub tool_dock_mode: ToolDockMode,
+    pub bottom_clearance: f32,
+    pub minimap_bottom_clearance: f32,
+}
+
+impl HudLayout {
+    pub fn compute(
+        screen: Rect,
+        show_comments: bool,
+        style_override: Option<bool>,
+        rtl: bool,
+    ) -> Self {
+        let comments_width = if show_comments {
+            (screen.width() * 0.36)
+                .clamp(200.0, 280.0)
+                .min((screen.width() - 180.0).max(160.0))
+        } else {
+            0.0
+        };
+        let avail_w = (screen.width() - comments_width).max(220.0);
+        let center_shift_x = if rtl {
+            comments_width * 0.5
+        } else {
+            -comments_width * 0.5
+        };
+
+        let style_auto_expanded = avail_w >= 860.0 && screen.height() >= 560.0;
+        let style_expanded = style_override.unwrap_or(style_auto_expanded);
+        let style_is_overlay = !style_auto_expanded && style_expanded;
+        let style_compact_chip = avail_w < 460.0;
+
+        let top_bar_tier = if avail_w >= 860.0 {
+            TopBarTier::Full
+        } else if avail_w >= 520.0 {
+            TopBarTier::Compact
+        } else {
+            TopBarTier::Narrow
+        };
+        let style_reserved = if style_auto_expanded {
+            248.0
+        } else if style_compact_chip {
+            42.0
+        } else {
+            96.0
+        };
+        let top_bar_max_w = (avail_w - style_reserved - 38.0).max(140.0);
+
+        let zoom_compact = avail_w < 1340.0;
+        let tool_dock_mode = if avail_w >= 1020.0 {
+            ToolDockMode::CenteredLarge
+        } else if avail_w >= 720.0 {
+            ToolDockMode::CornerMedium
+        } else if avail_w >= 440.0 {
+            ToolDockMode::CenteredCompact
+        } else {
+            ToolDockMode::TwoRowCompact
+        };
+
+        let (zoom_stacked_y, bottom_clearance, minimap_bottom_clearance) = match tool_dock_mode {
+            ToolDockMode::CenteredLarge | ToolDockMode::CornerMedium => (-14.0, 74.0, 66.0),
+            ToolDockMode::CenteredCompact => (-68.0, 114.0, 112.0),
+            ToolDockMode::TwoRowCompact => (-102.0, 148.0, 146.0),
+        };
+
+        Self {
+            rtl,
+            screen,
+            comments_width,
+            avail_w,
+            center_shift_x,
+            top_bar_tier,
+            top_bar_max_w,
+            style_auto_expanded,
+            style_expanded,
+            style_is_overlay,
+            style_compact_chip,
+            zoom_compact,
+            zoom_stacked_y,
+            tool_dock_mode,
+            bottom_clearance,
+            minimap_bottom_clearance,
+        }
+    }
 }
 
 fn panel_frame(snap: &ThemeSnapshot) -> egui::Frame {
@@ -280,7 +410,13 @@ fn menu_item(
     resp
 }
 
-pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot, rtl: bool) {
+pub fn show_top_bar(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    snap: &ThemeSnapshot,
+    layout: &HudLayout,
+) {
+    let rtl = layout.rtl;
     let anchor = if rtl {
         Align2::RIGHT_TOP
     } else {
@@ -292,19 +428,25 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
         Vec2::new(14.0, 14.0)
     };
 
-    egui::Area::new(Id::new("omadraw_top_bar"))
+    let area_resp = egui::Area::new(Id::new("omadraw_top_bar"))
         .anchor(anchor, offset)
         .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
+                ui.set_max_width(layout.top_bar_max_w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
+                    let menu_label = if layout.top_bar_tier == TopBarTier::Narrow {
+                        icons::menu().to_string()
+                    } else {
+                        format!("{}  {}", icons::menu(), app.t("file.menu"))
+                    };
                     if ui
                         .add(
                             Button::new(
-                                RichText::new(format!("{}  {}", icons::menu(), app.t("file.menu")))
+                                RichText::new(menu_label)
                                     .size(13.0)
                                     .color(snap.foreground()),
                             )
@@ -321,11 +463,18 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
 
                     ui.separator();
 
-                    let page_name = app
+                    let raw_page = app
                         .doc
                         .active_page()
                         .map(|p| app.display_str(&p.name))
                         .unwrap_or_else(|| "Page 1".into());
+                    let page_name = if layout.top_bar_tier == TopBarTier::Narrow {
+                        truncate_label(&raw_page, 8)
+                    } else if layout.top_bar_tier == TopBarTier::Compact {
+                        truncate_label(&raw_page, 14)
+                    } else {
+                        raw_page
+                    };
                     if ui
                         .add(
                             Button::new(
@@ -351,38 +500,57 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
                         }
                     }
 
-                    ui.separator();
-
-                    let title = app.display_doc_name();
-                    ui.label(
-                        RichText::new(app.display_str(&title))
-                            .strong()
-                            .size(13.5)
-                            .color(snap.foreground()),
-                    );
-
-                    if app.history.is_dirty(&app.doc) {
-                        let badge = app.t("file.unsaved_badge");
+                    let show_title = match layout.top_bar_tier {
+                        TopBarTier::Full => true,
+                        TopBarTier::Compact => layout.top_bar_max_w >= 230.0,
+                        TopBarTier::Narrow => layout.top_bar_max_w >= 210.0,
+                    };
+                    if show_title {
+                        ui.separator();
+                        let raw_title = app.display_str(&app.display_doc_name());
+                        let title = match layout.top_bar_tier {
+                            TopBarTier::Full => truncate_label(&raw_title, 28),
+                            TopBarTier::Compact => truncate_label(&raw_title, 14),
+                            TopBarTier::Narrow => truncate_label(&raw_title, 9),
+                        };
                         ui.label(
-                            RichText::new(format!("• {badge}"))
-                                .size(11.5)
-                                .color(snap.accent()),
+                            RichText::new(title)
+                                .strong()
+                                .size(13.5)
+                                .color(snap.foreground()),
                         );
                     }
 
-                    let shape_count = app
-                        .doc
-                        .active_page()
-                        .map(|p| p.shapes.len() as i64)
-                        .unwrap_or(0);
-                    ui.label(
-                        RichText::new(app.t_n("status.shapes_count", shape_count))
-                            .size(11.5)
-                            .color(snap.readable_muted()),
-                    );
+                    if app.history.is_dirty(&app.doc) {
+                        let badge = app.t("file.unsaved_badge");
+                        if layout.top_bar_tier == TopBarTier::Full {
+                            ui.label(
+                                RichText::new(format!("• {badge}"))
+                                    .size(11.5)
+                                    .color(snap.accent()),
+                            );
+                        } else {
+                            ui.label(RichText::new("•").size(13.0).color(snap.accent()))
+                                .on_hover_text(badge);
+                        }
+                    }
+
+                    if layout.top_bar_tier == TopBarTier::Full {
+                        let shape_count = app
+                            .doc
+                            .active_page()
+                            .map(|p| p.shapes.len() as i64)
+                            .unwrap_or(0);
+                        ui.label(
+                            RichText::new(app.t_n("status.shapes_count", shape_count))
+                                .size(11.5)
+                                .color(snap.readable_muted()),
+                        );
+                    }
                 });
             });
         });
+    app.hud_rects.top_bar = Some(area_resp.response.rect);
 
     if app.show_menu {
         let menu_offset = if rtl {
@@ -429,10 +597,15 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
     }
 
     if app.show_page_menu {
-        let page_offset = if rtl {
-            Vec2::new(-90.0, 56.0)
+        let page_x = if layout.top_bar_tier == TopBarTier::Narrow {
+            54.0
         } else {
-            Vec2::new(90.0, 56.0)
+            90.0
+        };
+        let page_offset = if rtl {
+            Vec2::new(-page_x, 56.0)
+        } else {
+            Vec2::new(page_x, 56.0)
         };
         egui::Area::new(Id::new("omadraw_page_menu"))
             .anchor(anchor, page_offset)
@@ -588,224 +761,304 @@ pub fn show_top_bar(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnaps
     }
 }
 
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        let head: String = s.chars().take(max_chars - 1).collect();
+        format!("{head}…")
+    }
+}
+
 pub fn show_style_inspector(
     app: &mut OmadrawApp,
     ctx: &egui::Context,
     snap: &ThemeSnapshot,
-    rtl: bool,
+    layout: &HudLayout,
 ) {
+    let rtl = layout.rtl;
     let anchor = if rtl {
         Align2::LEFT_TOP
     } else {
         Align2::RIGHT_TOP
     };
-    let comments_shift = if app.show_comments { 294.0 } else { 0.0 };
-    let offset = if rtl {
+    let comments_shift = layout.comments_width
+        + if layout.comments_width > 0.0 {
+            14.0
+        } else {
+            0.0
+        };
+    let base_offset = if rtl {
         Vec2::new(14.0 + comments_shift, 14.0)
     } else {
         Vec2::new(-14.0 - comments_shift, 14.0)
     };
 
-    egui::Area::new(Id::new("omadraw_style_inspector"))
-        .anchor(anchor, offset)
+    if !layout.style_auto_expanded {
+        let toggle_resp = egui::Area::new(Id::new("omadraw_style_toggle"))
+            .anchor(anchor, base_offset)
+            .fade_in(false)
+            .order(Order::Middle)
+            .show(ctx, |ui| {
+                let r = snap.radius.min(10);
+                egui::Frame::NONE
+                    .fill(snap.surface_bg())
+                    .stroke(Stroke::new(1.0_f32, snap.surface_border()))
+                    .corner_radius(CornerRadius::same(r))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        let active_col = snap.palette_color(app.current_style.color);
+                        let lbl = if layout.style_compact_chip {
+                            String::new()
+                        } else {
+                            app.t("style.title")
+                        };
+                        let resp = if lbl.is_empty() {
+                            icon_chip(
+                                ui,
+                                snap,
+                                icons::style(),
+                                13.0,
+                                Vec2::new(24.0, 22.0),
+                                layout.style_expanded,
+                            )
+                        } else {
+                            icon_label_chip(ui, snap, icons::style(), &lbl, layout.style_expanded)
+                        };
+                        let dot_pos = Pos2::new(resp.rect.right() - 4.0, resp.rect.top() + 4.0);
+                        ui.painter().circle_filled(dot_pos, 3.0, active_col);
+                        if resp
+                            .on_hover_text(format!("{} (Alt+S)", app.t("style.title")))
+                            .clicked()
+                        {
+                            app.style_panel_override = Some(!layout.style_expanded);
+                        }
+                    });
+            });
+        app.hud_rects.style_panel = Some(toggle_resp.response.rect);
+
+        if !layout.style_expanded {
+            return;
+        }
+    }
+
+    let panel_offset = if layout.style_is_overlay {
+        Vec2::new(base_offset.x, 56.0)
+    } else {
+        base_offset
+    };
+    let top_y = panel_offset.y;
+    let max_panel_w = (layout.avail_w - 28.0).clamp(180.0, 226.0);
+    let max_scroll_h = (layout.screen.height() - top_y - layout.bottom_clearance - 20.0).max(80.0);
+
+    let area_resp = egui::Area::new(Id::new("omadraw_style_inspector"))
+        .anchor(anchor, panel_offset)
         .fade_in(false)
-        .order(Order::Middle)
+        .order(if layout.style_is_overlay {
+            Order::Foreground
+        } else {
+            Order::Middle
+        })
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
-                ui.set_max_width(226.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    let mut style_changed = false;
-
-                    // Color swatches (5x2 grid)
-                    let palette = [
-                        PaletteColor::Foreground,
-                        PaletteColor::Accent,
-                        PaletteColor::Red,
-                        PaletteColor::Orange,
-                        PaletteColor::Yellow,
-                        PaletteColor::Green,
-                        PaletteColor::Cyan,
-                        PaletteColor::Blue,
-                        PaletteColor::Magenta,
-                        PaletteColor::Muted,
-                    ];
-                    ui.label(
-                        RichText::new(app.t("style.color"))
-                            .size(11.5)
-                            .color(snap.readable_muted()),
-                    );
-                    for row in palette.chunks(5) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for &pc in row {
-                                let c = snap.palette_color(pc);
-                                let selected = app.current_style.color == pc;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                                let cr = CornerRadius::same(snap.radius.min(5));
-                                ui.painter().rect_filled(rect, cr, c);
-                                if selected {
-                                    ui.painter().rect_stroke(
-                                        rect.expand(2.0),
-                                        cr,
-                                        Stroke::new(2.0_f32, snap.accent()),
-                                        StrokeKind::Outside,
-                                    );
-                                } else {
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        cr,
-                                        Stroke::new(1.0_f32, snap.surface_border()),
-                                        StrokeKind::Inside,
-                                    );
-                                }
-                                if resp.clicked() {
-                                    app.current_style.color = pc;
-                                    style_changed = true;
-                                }
-                            }
-                        });
-                    }
-
-                    // Fill
-                    ui.label(
-                        RichText::new(app.t("style.fill"))
-                            .size(11.5)
-                            .color(snap.readable_muted()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for (f, key) in [
-                            (FillStyle::None, "style.fill.none"),
-                            (FillStyle::Semi, "style.fill.semi"),
-                            (FillStyle::Solid, "style.fill.solid"),
-                            (FillStyle::Pattern, "style.fill.pattern"),
-                        ] {
-                            let active = app.current_style.fill == f;
-                            if style_chip(ui, snap, &app.t(key), active).clicked() {
-                                app.current_style.fill = f;
-                                style_changed = true;
-                            }
-                        }
+                ui.set_max_width(max_panel_w);
+                egui::ScrollArea::vertical()
+                    .max_height(max_scroll_h)
+                    .show(ui, |ui| {
+                        show_style_inspector_contents(app, ui, snap);
                     });
-
-                    // Dash
-                    ui.label(
-                        RichText::new(app.t("style.dash"))
-                            .size(11.5)
-                            .color(snap.readable_muted()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for (d, key) in [
-                            (DashStyle::Draw, "style.dash.draw"),
-                            (DashStyle::Solid, "style.dash.solid"),
-                            (DashStyle::Dashed, "style.dash.dashed"),
-                            (DashStyle::Dotted, "style.dash.dotted"),
-                        ] {
-                            let active = app.current_style.dash == d;
-                            if style_chip(ui, snap, &app.t(key), active).clicked() {
-                                app.current_style.dash = d;
-                                style_changed = true;
-                            }
-                        }
-                    });
-
-                    // Size
-                    ui.label(
-                        RichText::new(app.t("style.size"))
-                            .size(11.5)
-                            .color(snap.readable_muted()),
-                    );
-                    ui.horizontal(|ui| {
-                        for (sz, lbl) in [
-                            (StrokeSize::S, "S"),
-                            (StrokeSize::M, "M"),
-                            (StrokeSize::L, "L"),
-                            (StrokeSize::XL, "XL"),
-                        ] {
-                            let active = app.current_style.size == sz;
-                            if style_chip(ui, snap, lbl, active).clicked() {
-                                app.current_style.size = sz;
-                                style_changed = true;
-                            }
-                        }
-                    });
-
-                    // Font
-                    ui.label(
-                        RichText::new(app.t("style.font"))
-                            .size(11.5)
-                            .color(snap.readable_muted()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for (ff, key) in [
-                            (FontFamily::Draw, "style.font.draw"),
-                            (FontFamily::Sans, "style.font.sans"),
-                            (FontFamily::Serif, "style.font.serif"),
-                            (FontFamily::Mono, "style.font.mono"),
-                        ] {
-                            let active = app.current_style.font == ff;
-                            if style_chip(ui, snap, &app.t(key), active).clicked() {
-                                app.current_style.font = ff;
-                                style_changed = true;
-                            }
-                        }
-                    });
-
-                    if style_changed {
-                        app.apply_style_to_selected();
-                    }
-
-                    // Contextual selection actions
-                    if !app.selected_ids.is_empty() {
-                        ui.separator();
-                        let sel_n = app.selected_ids.len() as i64;
-                        ui.label(
-                            RichText::new(app.t_n("status.selected_count", sel_n))
-                                .size(11.5)
-                                .color(snap.accent()),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            if sel_n >= 2
-                                && style_chip(ui, snap, &app.t("edit.group"), false).clicked()
-                            {
-                                app.group_selected();
-                            }
-                            if style_chip(ui, snap, &app.t("edit.bring_to_front"), false).clicked()
-                            {
-                                app.apply_z_order(ZOrderOp::Front);
-                            }
-                            if style_chip(ui, snap, &app.t("edit.send_to_back"), false).clicked() {
-                                app.apply_z_order(ZOrderOp::Back);
-                            }
-                            if sel_n >= 2
-                                && style_chip(ui, snap, &app.t("edit.align_left"), false).clicked()
-                            {
-                                app.align_selected(AlignOp::Left);
-                            }
-                            if sel_n >= 2
-                                && style_chip(ui, snap, &app.t("edit.align_center"), false)
-                                    .clicked()
-                            {
-                                app.align_selected(AlignOp::CenterX);
-                            }
-                            if sel_n >= 3
-                                && style_chip(ui, snap, &app.t("edit.distribute_h"), false)
-                                    .clicked()
-                            {
-                                app.distribute_selected(Axis::Horizontal);
-                            }
-                            if style_chip(ui, snap, &app.t("edit.lock"), false).clicked() {
-                                app.toggle_lock_selected();
-                            }
-                            if style_chip(ui, snap, &app.t("edit.delete"), false).clicked() {
-                                app.delete_selected();
-                            }
-                        });
-                    }
-                });
             });
         });
+
+    if !layout.style_is_overlay {
+        app.hud_rects.style_panel = Some(area_resp.response.rect);
+    }
+}
+
+fn show_style_inspector_contents(app: &mut OmadrawApp, ui: &mut egui::Ui, snap: &ThemeSnapshot) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let mut style_changed = false;
+
+        // Color swatches (5x2 grid)
+        let palette = [
+            PaletteColor::Foreground,
+            PaletteColor::Accent,
+            PaletteColor::Red,
+            PaletteColor::Orange,
+            PaletteColor::Yellow,
+            PaletteColor::Green,
+            PaletteColor::Cyan,
+            PaletteColor::Blue,
+            PaletteColor::Magenta,
+            PaletteColor::Muted,
+        ];
+        ui.label(
+            RichText::new(app.t("style.color"))
+                .size(11.5)
+                .color(snap.readable_muted()),
+        );
+        for row in palette.chunks(5) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &pc in row {
+                    let c = snap.palette_color(pc);
+                    let selected = app.current_style.color == pc;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                    let cr = CornerRadius::same(snap.radius.min(5));
+                    ui.painter().rect_filled(rect, cr, c);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect.expand(2.0),
+                            cr,
+                            Stroke::new(2.0_f32, snap.accent()),
+                            StrokeKind::Outside,
+                        );
+                    } else {
+                        ui.painter().rect_stroke(
+                            rect,
+                            cr,
+                            Stroke::new(1.0_f32, snap.surface_border()),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if resp.clicked() {
+                        app.current_style.color = pc;
+                        style_changed = true;
+                    }
+                }
+            });
+        }
+
+        // Fill
+        ui.label(
+            RichText::new(app.t("style.fill"))
+                .size(11.5)
+                .color(snap.readable_muted()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (f, key) in [
+                (FillStyle::None, "style.fill.none"),
+                (FillStyle::Semi, "style.fill.semi"),
+                (FillStyle::Solid, "style.fill.solid"),
+                (FillStyle::Pattern, "style.fill.pattern"),
+            ] {
+                let active = app.current_style.fill == f;
+                if style_chip(ui, snap, &app.t(key), active).clicked() {
+                    app.current_style.fill = f;
+                    style_changed = true;
+                }
+            }
+        });
+
+        // Dash
+        ui.label(
+            RichText::new(app.t("style.dash"))
+                .size(11.5)
+                .color(snap.readable_muted()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (d, key) in [
+                (DashStyle::Draw, "style.dash.draw"),
+                (DashStyle::Solid, "style.dash.solid"),
+                (DashStyle::Dashed, "style.dash.dashed"),
+                (DashStyle::Dotted, "style.dash.dotted"),
+            ] {
+                let active = app.current_style.dash == d;
+                if style_chip(ui, snap, &app.t(key), active).clicked() {
+                    app.current_style.dash = d;
+                    style_changed = true;
+                }
+            }
+        });
+
+        // Size
+        ui.label(
+            RichText::new(app.t("style.size"))
+                .size(11.5)
+                .color(snap.readable_muted()),
+        );
+        ui.horizontal(|ui| {
+            for (sz, lbl) in [
+                (StrokeSize::S, "S"),
+                (StrokeSize::M, "M"),
+                (StrokeSize::L, "L"),
+                (StrokeSize::XL, "XL"),
+            ] {
+                let active = app.current_style.size == sz;
+                if style_chip(ui, snap, lbl, active).clicked() {
+                    app.current_style.size = sz;
+                    style_changed = true;
+                }
+            }
+        });
+
+        // Font
+        ui.label(
+            RichText::new(app.t("style.font"))
+                .size(11.5)
+                .color(snap.readable_muted()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (ff, key) in [
+                (FontFamily::Draw, "style.font.draw"),
+                (FontFamily::Sans, "style.font.sans"),
+                (FontFamily::Serif, "style.font.serif"),
+                (FontFamily::Mono, "style.font.mono"),
+            ] {
+                let active = app.current_style.font == ff;
+                if style_chip(ui, snap, &app.t(key), active).clicked() {
+                    app.current_style.font = ff;
+                    style_changed = true;
+                }
+            }
+        });
+
+        if style_changed {
+            app.apply_style_to_selected();
+        }
+
+        // Contextual selection actions
+        if !app.selected_ids.is_empty() {
+            ui.separator();
+            let sel_n = app.selected_ids.len() as i64;
+            ui.label(
+                RichText::new(app.t_n("status.selected_count", sel_n))
+                    .size(11.5)
+                    .color(snap.accent()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if sel_n >= 2 && style_chip(ui, snap, &app.t("edit.group"), false).clicked() {
+                    app.group_selected();
+                }
+                if style_chip(ui, snap, &app.t("edit.bring_to_front"), false).clicked() {
+                    app.apply_z_order(ZOrderOp::Front);
+                }
+                if style_chip(ui, snap, &app.t("edit.send_to_back"), false).clicked() {
+                    app.apply_z_order(ZOrderOp::Back);
+                }
+                if sel_n >= 2 && style_chip(ui, snap, &app.t("edit.align_left"), false).clicked() {
+                    app.align_selected(AlignOp::Left);
+                }
+                if sel_n >= 2 && style_chip(ui, snap, &app.t("edit.align_center"), false).clicked()
+                {
+                    app.align_selected(AlignOp::CenterX);
+                }
+                if sel_n >= 3 && style_chip(ui, snap, &app.t("edit.distribute_h"), false).clicked()
+                {
+                    app.distribute_selected(Axis::Horizontal);
+                }
+                if style_chip(ui, snap, &app.t("edit.lock"), false).clicked() {
+                    app.toggle_lock_selected();
+                }
+                if style_chip(ui, snap, &app.t("edit.delete"), false).clicked() {
+                    app.delete_selected();
+                }
+            });
+        }
+    });
 }
 
 fn style_chip(
@@ -829,15 +1082,75 @@ fn style_chip(
     ui.add(btn)
 }
 
-pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot) {
+pub fn show_bottom_dock(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    snap: &ThemeSnapshot,
+    layout: &HudLayout,
+) {
+    let (dock_anchor, dock_offset, btn_size, spacing, two_row) = match layout.tool_dock_mode {
+        ToolDockMode::CenteredLarge => (
+            Align2::CENTER_BOTTOM,
+            Vec2::new(layout.center_shift_x, -14.0),
+            34.0,
+            5.0,
+            false,
+        ),
+        ToolDockMode::CornerMedium => {
+            let comments_shift = layout.comments_width
+                + if layout.comments_width > 0.0 {
+                    14.0
+                } else {
+                    0.0
+                };
+            if layout.rtl {
+                (
+                    Align2::LEFT_BOTTOM,
+                    Vec2::new(14.0 + comments_shift, -14.0),
+                    30.0,
+                    4.0,
+                    false,
+                )
+            } else {
+                (
+                    Align2::RIGHT_BOTTOM,
+                    Vec2::new(-14.0 - comments_shift, -14.0),
+                    30.0,
+                    4.0,
+                    false,
+                )
+            }
+        }
+        ToolDockMode::CenteredCompact => (
+            Align2::CENTER_BOTTOM,
+            Vec2::new(layout.center_shift_x, -14.0),
+            28.0,
+            3.0,
+            false,
+        ),
+        ToolDockMode::TwoRowCompact => (
+            Align2::CENTER_BOTTOM,
+            Vec2::new(layout.center_shift_x, -14.0),
+            28.0,
+            4.0,
+            true,
+        ),
+    };
+
     if app.show_geo_picker {
+        let geo_y = if two_row { -102.0 } else { -68.0 };
+        let geo_max_w = (layout.avail_w - 28.0).clamp(180.0, 520.0);
         egui::Area::new(Id::new("omadraw_geo_picker"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(60.0, -68.0))
+            .anchor(
+                Align2::CENTER_BOTTOM,
+                Vec2::new(layout.center_shift_x, geo_y),
+            )
             .fade_in(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width(geo_max_w);
+                    ui.horizontal_wrapped(|ui| {
                         let sel_geo_idx = app.geo_picker_index.min(GEO_PICKER_KINDS.len() - 1);
                         for (idx, (geo, key)) in GEO_PICKER_KINDS.iter().copied().enumerate() {
                             let active = app.tool == Tool::Geo(geo);
@@ -874,35 +1187,34 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
             });
     }
 
-    egui::Area::new(Id::new("omadraw_tool_dock"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+    let dock_resp = egui::Area::new(Id::new("omadraw_tool_dock"))
+        .anchor(dock_anchor, dock_offset)
         .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let geo_tool = Tool::Geo(app.last_geo);
-                    let tools = [
-                        (Tool::Select, "tool.select"),
-                        (Tool::Hand, "tool.hand"),
-                        (Tool::Draw, "tool.draw"),
-                        (Tool::Eraser, "tool.eraser"),
-                        (Tool::Arrow, "tool.arrow"),
-                        (Tool::Line, "tool.line"),
-                        (Tool::Text, "tool.text"),
-                        (Tool::Note, "tool.note"),
-                        (geo_tool, "tool.geo"),
-                        (Tool::Frame, "tool.frame"),
-                        (Tool::Comment, "tool.comment"),
-                    ];
+                let geo_tool = Tool::Geo(app.last_geo);
+                let tools = [
+                    (Tool::Select, "tool.select"),
+                    (Tool::Hand, "tool.hand"),
+                    (Tool::Draw, "tool.draw"),
+                    (Tool::Eraser, "tool.eraser"),
+                    (Tool::Arrow, "tool.arrow"),
+                    (Tool::Line, "tool.line"),
+                    (Tool::Text, "tool.text"),
+                    (Tool::Note, "tool.note"),
+                    (geo_tool, "tool.geo"),
+                    (Tool::Frame, "tool.frame"),
+                    (Tool::Comment, "tool.comment"),
+                ];
 
-                    for (t, key) in tools {
+                let render_tool_btn =
+                    |ui: &mut egui::Ui, t: Tool, key: &str, app: &mut OmadrawApp| {
                         let active = match (app.tool, t) {
                             (Tool::Geo(_), Tool::Geo(_)) => true,
                             _ => app.tool == t,
                         };
-                        let resp = paint_tool_button(ui, snap, t, active);
+                        let resp = paint_tool_button(ui, snap, t, active, btn_size);
                         let tip = format!("{} ({})", app.t(key), t.shortcut_badge());
                         let resp = resp.on_hover_text(tip);
                         if resp.clicked() {
@@ -925,18 +1237,46 @@ pub fn show_bottom_dock(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeS
                                 }
                             }
                         }
-                    }
+                    };
 
-                    ui.separator();
-                    // Image insert button
-                    let img_btn = paint_image_tool_button(ui, snap);
-                    let img_tip = app.t("tool.image");
-                    if img_btn.on_hover_text(img_tip).clicked() {
-                        app.trigger_insert_image(ctx);
-                    }
-                });
+                if two_row {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(spacing);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for (t, key) in tools.iter().take(6).copied() {
+                                render_tool_btn(ui, t, key, app);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for (t, key) in tools.iter().skip(6).copied() {
+                                render_tool_btn(ui, t, key, app);
+                            }
+                            let img_btn = paint_image_tool_button(ui, snap, btn_size);
+                            let img_tip = app.t("tool.image");
+                            if img_btn.on_hover_text(img_tip).clicked() {
+                                app.trigger_insert_image(ctx);
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        for (t, key) in tools {
+                            render_tool_btn(ui, t, key, app);
+                        }
+                        ui.separator();
+                        let img_btn = paint_image_tool_button(ui, snap, btn_size);
+                        let img_tip = app.t("tool.image");
+                        if img_btn.on_hover_text(img_tip).clicked() {
+                            app.trigger_insert_image(ctx);
+                        }
+                    });
+                }
             });
         });
+    app.hud_rects.tool_dock = Some(dock_resp.response.rect);
 }
 
 fn galley_visual_bounds(galley: &egui::Galley) -> Rect {
@@ -1068,12 +1408,14 @@ fn paint_tool_button(
     snap: &ThemeSnapshot,
     tool: Tool,
     active: bool,
+    size: f32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let cr = CornerRadius::same(snap.radius.min(6));
     let (bg, fg) = chip_colors(snap, active, resp.hovered());
     ui.painter().rect_filled(rect, cr, bg);
-    paint_centered_icon(ui.painter(), rect.center(), icons::tool(tool), 18.0, fg);
+    let icon_sz = (size * 0.53).clamp(14.0, 18.0);
+    paint_centered_icon(ui.painter(), rect.center(), icons::tool(tool), icon_sz, fg);
     if matches!(tool, Tool::Geo(_)) {
         ui.painter()
             .circle_filled(Pos2::new(rect.max.x - 5.0, rect.max.y - 5.0), 1.6, fg);
@@ -1081,25 +1423,36 @@ fn paint_tool_button(
     resp
 }
 
-fn paint_image_tool_button(ui: &mut egui::Ui, snap: &ThemeSnapshot) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+fn paint_image_tool_button(ui: &mut egui::Ui, snap: &ThemeSnapshot, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let cr = CornerRadius::same(snap.radius.min(6));
     let (bg, fg) = chip_colors(snap, false, resp.hovered());
     ui.painter().rect_filled(rect, cr, bg);
-    paint_centered_icon(ui.painter(), rect.center(), icons::image(), 18.0, fg);
+    let icon_sz = (size * 0.53).clamp(14.0, 18.0);
+    paint_centered_icon(ui.painter(), rect.center(), icons::image(), icon_sz, fg);
     resp
 }
 
-pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot, rtl: bool) {
-    let anchor = if rtl {
-        Align2::RIGHT_BOTTOM
+pub fn show_zoom_pill(
+    app: &mut OmadrawApp,
+    ctx: &egui::Context,
+    snap: &ThemeSnapshot,
+    layout: &HudLayout,
+) {
+    let rtl = layout.rtl;
+    let stacked = matches!(
+        layout.tool_dock_mode,
+        ToolDockMode::CenteredCompact | ToolDockMode::TwoRowCompact
+    );
+    let (anchor, offset) = if stacked {
+        (
+            Align2::CENTER_BOTTOM,
+            Vec2::new(layout.center_shift_x, layout.zoom_stacked_y),
+        )
+    } else if rtl {
+        (Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
     } else {
-        Align2::LEFT_BOTTOM
-    };
-    let offset = if rtl {
-        Vec2::new(-14.0, -14.0)
-    } else {
-        Vec2::new(14.0, -14.0)
+        (Align2::LEFT_BOTTOM, Vec2::new(14.0, -14.0))
     };
     let zoom_pct = app
         .doc
@@ -1107,7 +1460,7 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
         .map(|p| (p.camera.zoom * 100.0).round() as i32)
         .unwrap_or(100);
 
-    egui::Area::new(Id::new("omadraw_zoom_pill"))
+    let area_resp = egui::Area::new(Id::new("omadraw_zoom_pill"))
         .anchor(anchor, offset)
         .fade_in(false)
         .order(Order::Middle)
@@ -1122,6 +1475,7 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         if icon_chip(ui, snap, icons::minus(), 12.5, Vec2::new(22.0, 22.0), false)
+                            .on_hover_text(format!("{} (-)", app.t("view.zoom_out")))
                             .clicked()
                         {
                             app.zoom_by(1.0 / 1.2);
@@ -1133,44 +1487,81 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
                             app.zoom_reset();
                         }
                         if icon_chip(ui, snap, icons::plus(), 12.5, Vec2::new(22.0, 22.0), false)
+                            .on_hover_text(format!("{} (+)", app.t("view.zoom_in")))
                             .clicked()
                         {
                             app.zoom_by(1.2);
                         }
                         ui.separator();
-                        if icon_label_chip(
-                            ui,
-                            snap,
-                            icons::grid(),
-                            &app.t("view.toggle_grid"),
-                            app.show_grid,
-                        )
-                        .clicked()
-                        {
+                        let grid_resp = if layout.zoom_compact {
+                            icon_chip(
+                                ui,
+                                snap,
+                                icons::grid(),
+                                13.0,
+                                Vec2::new(24.0, 22.0),
+                                app.show_grid,
+                            )
+                            .on_hover_text(format!("{} (G)", app.t("view.toggle_grid")))
+                        } else {
+                            icon_label_chip(
+                                ui,
+                                snap,
+                                icons::grid(),
+                                &app.t("view.toggle_grid"),
+                                app.show_grid,
+                            )
+                        };
+                        if grid_resp.clicked() {
                             app.show_grid = !app.show_grid;
                         }
-                        if icon_label_chip(
-                            ui,
-                            snap,
-                            icons::minimap(),
-                            &app.t("view.toggle_minimap"),
-                            app.show_minimap,
-                        )
-                        .clicked()
-                        {
+
+                        let map_resp = if layout.zoom_compact {
+                            icon_chip(
+                                ui,
+                                snap,
+                                icons::minimap(),
+                                13.0,
+                                Vec2::new(24.0, 22.0),
+                                app.show_minimap,
+                            )
+                            .on_hover_text(format!("{} (M)", app.t("view.toggle_minimap")))
+                        } else {
+                            icon_label_chip(
+                                ui,
+                                snap,
+                                icons::minimap(),
+                                &app.t("view.toggle_minimap"),
+                                app.show_minimap,
+                            )
+                        };
+                        if map_resp.clicked() {
                             app.show_minimap = !app.show_minimap;
                         }
-                        if icon_label_chip(
-                            ui,
-                            snap,
-                            icons::comment(),
-                            &app.t("comments.title"),
-                            app.show_comments,
-                        )
-                        .clicked()
-                        {
+
+                        let cmt_resp = if layout.zoom_compact {
+                            icon_chip(
+                                ui,
+                                snap,
+                                icons::comment(),
+                                13.0,
+                                Vec2::new(24.0, 22.0),
+                                app.show_comments,
+                            )
+                            .on_hover_text(app.t("comments.title"))
+                        } else {
+                            icon_label_chip(
+                                ui,
+                                snap,
+                                icons::comment(),
+                                &app.t("comments.title"),
+                                app.show_comments,
+                            )
+                        };
+                        if cmt_resp.clicked() {
                             app.show_comments = !app.show_comments;
                         }
+
                         if icon_chip(
                             ui,
                             snap,
@@ -1187,21 +1578,24 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
                     });
                 });
         });
+    app.hud_rects.zoom_pill = Some(area_resp.response.rect);
 }
 
 pub fn show_comments_panel(
     app: &mut OmadrawApp,
     ctx: &egui::Context,
     snap: &ThemeSnapshot,
-    rtl: bool,
+    layout: &HudLayout,
 ) {
-    let side = if rtl {
+    let side = if layout.rtl {
         egui::panel::Side::Left
     } else {
         egui::panel::Side::Right
     };
-    SidePanel::new(side, "omadraw_comments_panel")
-        .default_width(280.0)
+    let width = layout.comments_width.max(160.0);
+    let panel_resp = SidePanel::new(side, "omadraw_comments_panel")
+        .exact_width(width)
+        .resizable(false)
         .frame(
             egui::Frame::NONE
                 .fill(snap.surface_bg())
@@ -1385,6 +1779,7 @@ pub fn show_comments_panel(
                 }
             }
         });
+    app.hud_rects.comments_panel = Some(panel_resp.response.rect);
 }
 
 pub fn show_comment_popovers(
@@ -1689,6 +2084,9 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
             );
         });
 
+    let modal_w = (screen.width() - 48.0).clamp(260.0, 640.0);
+    let max_body_h = (screen.height() - 120.0).max(120.0);
+
     egui::Area::new(Id::new("omadraw_shortcuts_modal"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fade_in(false)
@@ -1701,8 +2099,8 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
                 .corner_radius(CornerRadius::same(r))
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
-                    ui.set_min_width(640.0);
-                    ui.spacing_mut().item_spacing.x = 24.0;
+                    ui.set_width(modal_w);
+                    ui.spacing_mut().item_spacing.x = 16.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(app.t("shortcuts.title"))
@@ -1728,35 +2126,53 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
                         });
                     });
                     ui.separator();
-                    ui.columns(2, |cols| {
-                        let mid = SHORTCUT_DOCS.len().div_ceil(2);
-                        for (col_idx, slice) in [&SHORTCUT_DOCS[..mid], &SHORTCUT_DOCS[mid..]]
-                            .iter()
-                            .enumerate()
-                        {
-                            let col = &mut cols[col_idx];
-                            for entry in *slice {
-                                col.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(app.t(entry.action_key))
-                                            .size(12.5)
-                                            .color(snap.foreground()),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(entry.keys)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(snap.accent()),
-                                            );
-                                        },
-                                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(max_body_h)
+                        .show(ui, |ui| {
+                            let render_entry =
+                                |ui: &mut egui::Ui, entry: &super::shortcuts::ShortcutDoc| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(app.t(entry.action_key))
+                                                .size(12.5)
+                                                .color(snap.foreground()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(entry.keys)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(snap.accent()),
+                                                );
+                                            },
+                                        );
+                                    });
+                                };
+
+                            if modal_w >= 520.0 {
+                                ui.columns(2, |cols| {
+                                    let mid = SHORTCUT_DOCS.len().div_ceil(2);
+                                    for (col_idx, slice) in
+                                        [&SHORTCUT_DOCS[..mid], &SHORTCUT_DOCS[mid..]]
+                                            .iter()
+                                            .enumerate()
+                                    {
+                                        let col = &mut cols[col_idx];
+                                        for entry in *slice {
+                                            render_entry(col, entry);
+                                        }
+                                    }
+                                });
+                            } else {
+                                ui.vertical(|ui| {
+                                    for entry in SHORTCUT_DOCS {
+                                        render_entry(ui, entry);
+                                    }
                                 });
                             }
-                        }
-                    });
+                        });
                 });
         });
 }
@@ -1775,6 +2191,7 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
             );
         });
 
+    let modal_w = (screen.width() - 48.0).clamp(240.0, 380.0);
     egui::Area::new(Id::new("omadraw_quit_confirm"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fade_in(false)
@@ -1787,7 +2204,8 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
                 .corner_radius(CornerRadius::same(r))
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
-                    ui.set_min_width(340.0);
+                    ui.set_max_width(modal_w);
+                    ui.set_min_width(modal_w.min(340.0));
                     ui.label(
                         RichText::new(app.t("quit.title"))
                             .strong()
@@ -1802,7 +2220,7 @@ pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: 
                             .color(snap.foreground()),
                     );
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let focus_idx = app.quit_confirm_index.min(2);
                         let save_resp = ui.add(
                             Button::new(
@@ -1888,11 +2306,16 @@ pub fn show_toast(
     _app: &OmadrawApp,
     ctx: &egui::Context,
     snap: &ThemeSnapshot,
+    layout: &HudLayout,
     message: &str,
     is_error: bool,
 ) {
+    let max_w = (layout.avail_w - 32.0).max(160.0);
     egui::Area::new(Id::new("omadraw_toast"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -68.0))
+        .anchor(
+            Align2::CENTER_BOTTOM,
+            Vec2::new(layout.center_shift_x, -layout.bottom_clearance),
+        )
         .fade_in(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
@@ -1907,6 +2330,7 @@ pub fn show_toast(
                 .corner_radius(chip_radius(snap))
                 .inner_margin(egui::Margin::symmetric(14, 7))
                 .show(ui, |ui| {
+                    ui.set_max_width(max_w);
                     ui.label(RichText::new(message).size(12.5).color(snap.foreground()));
                 });
         });

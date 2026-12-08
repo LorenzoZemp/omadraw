@@ -1026,3 +1026,140 @@ fn keyboard_controls_main_menu_page_menu_and_quit_modal() {
     send_key(&mut app, &mut t, egui::Key::Enter, egui::Modifiers::NONE);
     assert!(!app.pending_close_confirm);
 }
+
+#[test]
+fn adaptive_layout_has_no_overlapping_hud_across_tiled_sizes() {
+    use omadraw::ui::panels::HudLayout;
+
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+
+    let assert_no_hud_overlap = |label: &str, w: f32, h: f32, show_comments: bool, lang: &str| {
+        let (_d, mut app) = make_app(dark_toml, lang);
+        app.show_comments = show_comments;
+        app.selected_ids.insert("s1".into());
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+
+        for frame in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.04),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.ui_frame(c));
+        }
+
+        let r = app.hud_rects;
+        let entries: Vec<(&str, egui::Rect)> = [
+            ("top_bar", r.top_bar),
+            ("style_panel", r.style_panel),
+            ("tool_dock", r.tool_dock),
+            ("zoom_pill", r.zoom_pill),
+            ("comments_panel", r.comments_panel),
+        ]
+        .into_iter()
+        .filter_map(|(name, opt)| opt.map(|rect| (name, rect)))
+        .collect();
+
+        assert!(
+            entries.len() >= 4,
+            "{label}: expected at least 4 HUD rects, got {}",
+            entries.len()
+        );
+
+        let padded_screen = screen.expand(2.0);
+        for (name, rect) in &entries {
+            assert!(
+                padded_screen.contains_rect(*rect),
+                "{label} ({w}x{h}): {name} {rect:?} escapes screen {screen:?}"
+            );
+        }
+
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let (n1, r1) = entries[i];
+                let (n2, r2) = entries[j];
+                assert!(
+                    !r1.shrink(1.0).intersects(r2.shrink(1.0)),
+                    "{label} ({w}x{h}): {n1} {r1:?} overlaps {n2} {r2:?}"
+                );
+            }
+        }
+    };
+
+    for (w, h) in [
+        (1440.0, 900.0),
+        (1280.0, 800.0),
+        (960.0, 1080.0),
+        (800.0, 600.0),
+        (640.0, 540.0),
+        (480.0, 720.0),
+        (420.0, 420.0),
+    ] {
+        assert_no_hud_overlap("default", w, h, false, "en");
+    }
+
+    assert_no_hud_overlap("with_comments", 960.0, 640.0, true, "en");
+    assert_no_hud_overlap("rtl_tiled", 640.0, 540.0, false, "ar");
+
+    // On a small tiled window (640x540), Style Inspector auto-collapses and Alt+S / Escape toggles it.
+    let (_d, mut app) = make_app(dark_toml, "en");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 540.0));
+    let mut t = 0.0;
+    let run_small = |ctx: &egui::Context,
+                     app: &mut OmadrawApp,
+                     t: &mut f64,
+                     events: Vec<egui::Event>,
+                     modifiers: egui::Modifiers| {
+        *t += 0.04;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(*t),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| app.ui_frame(c));
+    };
+
+    run_small(&ctx, &mut app, &mut t, vec![], egui::Modifiers::NONE);
+    let collapsed = HudLayout::compute(screen, false, app.style_panel_override, false);
+    assert!(!collapsed.style_auto_expanded);
+    assert!(!collapsed.style_expanded);
+
+    run_small(
+        &ctx,
+        &mut app,
+        &mut t,
+        vec![egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        egui::Modifiers::ALT,
+    );
+    let expanded = HudLayout::compute(screen, false, app.style_panel_override, false);
+    assert!(expanded.style_expanded);
+    assert!(expanded.style_is_overlay);
+
+    run_small(
+        &ctx,
+        &mut app,
+        &mut t,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+    let after_esc = HudLayout::compute(screen, false, app.style_panel_override, false);
+    assert!(!after_esc.style_expanded);
+}
