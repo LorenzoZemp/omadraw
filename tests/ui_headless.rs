@@ -1163,3 +1163,303 @@ fn adaptive_layout_has_no_overlapping_hud_across_tiled_sizes() {
     let after_esc = HudLayout::compute(screen, false, app.style_panel_override, false);
     assert!(!after_esc.style_expanded);
 }
+
+fn find_nth_label_center(
+    shapes: &[egui::epaint::ClippedShape],
+    label: &str,
+    within: egui::Rect,
+    nth: usize,
+) -> Option<egui::Pos2> {
+    fn walk(shape: &egui::Shape, label: &str, within: egui::Rect, out: &mut Vec<egui::Pos2>) {
+        match shape {
+            egui::Shape::Text(ts) => {
+                if ts.galley.text() == label {
+                    let c = egui::Rect::from_min_size(ts.pos, ts.galley.size()).center();
+                    if within.contains(c) {
+                        out.push(c);
+                    }
+                }
+            }
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    walk(s, label, within, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    for cs in shapes {
+        walk(&cs.shape, label, within, &mut hits);
+    }
+    hits.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    hits.get(nth).copied()
+}
+
+fn click_point(ctx: &egui::Context, app: &mut OmadrawApp, t: &mut f64, pos: egui::Pos2) {
+    step_ui(
+        ctx,
+        app,
+        t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(pos)],
+    );
+    step_ui(
+        ctx,
+        app,
+        t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        ctx,
+        app,
+        t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+}
+
+#[test]
+fn style_inspector_fill_dash_font_selection_and_rendering_work() {
+    use omadraw::model::{DashStyle, FillStyle, FontFamily, PaletteColor};
+
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+        page.shapes.clear();
+        page.shapes.push(Shape::new(
+            "ellipse_1",
+            -120.0,
+            -70.0,
+            ShapeKind::Geo {
+                geo: GeoKind::Ellipse,
+                w: 220.0,
+                h: 140.0,
+                text: "Hello World".into(),
+                align: TextAlign::Middle,
+                vertical_align: VerticalAlign::Middle,
+            },
+        ));
+        let mut s2 = Shape::new(
+            "rect_blue",
+            -120.0,
+            100.0,
+            ShapeKind::Geo {
+                geo: GeoKind::Rectangle,
+                w: 140.0,
+                h: 60.0,
+                text: "Other".into(),
+                align: TextAlign::Middle,
+                vertical_align: VerticalAlign::Middle,
+            },
+        );
+        s2.style.color = PaletteColor::Blue;
+        s2.style.fill = FillStyle::Semi;
+        s2.style.dash = DashStyle::Dashed;
+        s2.style.font = FontFamily::Mono;
+        page.shapes.push(s2);
+    }
+    app.show_grid = false;
+    app.selected_ids.insert("ellipse_1".into());
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+    let run_capture = |ctx: &egui::Context, app: &mut OmadrawApp, t: &mut f64| {
+        *t += 0.04;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*t),
+                ..Default::default()
+            },
+            |c| app.ui_frame(c),
+        )
+    };
+
+    let mut out = run_capture(&ctx, &mut app, &mut t);
+    for _ in 0..3 {
+        out = run_capture(&ctx, &mut app, &mut t);
+    }
+    let inspector_rect = app
+        .hud_rects
+        .style_panel
+        .expect("style inspector visible at 1280x800");
+
+    let click_inspector_label = |label: &str,
+                                 nth: usize,
+                                 ctx: &egui::Context,
+                                 app: &mut OmadrawApp,
+                                 t: &mut f64,
+                                 out: &mut egui::FullOutput| {
+        let pos =
+            find_nth_label_center(&out.shapes, label, inspector_rect, nth).unwrap_or_else(|| {
+                panic!("missing inspector chip {label:?}[{nth}] in {inspector_rect:?}")
+            });
+        click_point(ctx, app, t, pos);
+        *out = run_capture(ctx, app, t);
+    };
+
+    let snapshot_ellipse = |app: &OmadrawApp| {
+        omadraw::render::headless::render_canvas_png(
+            &app.doc,
+            Some(app.doc.active_page_id.as_str()),
+            &app.theme.snapshot(),
+            Some(omadraw::model::geometry::Aabb::from_xywh(
+                -130.0, -80.0, 240.0, 160.0,
+            )),
+            360,
+            260,
+            16.0,
+        )
+        .unwrap()
+        .into_raw()
+    };
+
+    // Click all Fill options
+    let mut fill_renders = Vec::new();
+    for (lbl, expected) in [
+        ("Solid", FillStyle::Solid),
+        ("Pattern", FillStyle::Pattern),
+        ("Semi", FillStyle::Semi),
+        ("None", FillStyle::None),
+    ] {
+        click_inspector_label(lbl, 0, &ctx, &mut app, &mut t, &mut out);
+        assert_eq!(app.current_style.fill, expected);
+        assert_eq!(
+            app.doc
+                .active_page()
+                .unwrap()
+                .shape("ellipse_1")
+                .unwrap()
+                .style
+                .fill,
+            expected,
+            "clicking Fill={lbl} did not update selected shape"
+        );
+        fill_renders.push((lbl, snapshot_ellipse(&app)));
+    }
+    for i in 0..fill_renders.len() {
+        for j in (i + 1)..fill_renders.len() {
+            assert_ne!(
+                fill_renders[i].1, fill_renders[j].1,
+                "Fill {} and {} must render visually differently",
+                fill_renders[i].0, fill_renders[j].0
+            );
+        }
+    }
+
+    // Click all Dash options ("Solid" is nth=1 because Fill has "Solid" at nth=0)
+    let mut dash_renders = Vec::new();
+    for (lbl, nth, expected) in [
+        ("Solid", 1, DashStyle::Solid),
+        ("Dashed", 0, DashStyle::Dashed),
+        ("Dotted", 0, DashStyle::Dotted),
+        ("Sketch", 0, DashStyle::Draw),
+    ] {
+        click_inspector_label(lbl, nth, &ctx, &mut app, &mut t, &mut out);
+        assert_eq!(app.current_style.dash, expected);
+        assert_eq!(
+            app.doc
+                .active_page()
+                .unwrap()
+                .shape("ellipse_1")
+                .unwrap()
+                .style
+                .dash,
+            expected,
+            "clicking Dash={lbl} did not update selected shape"
+        );
+        dash_renders.push((lbl, snapshot_ellipse(&app)));
+    }
+    assert_ne!(
+        dash_renders[0].1, dash_renders[1].1,
+        "Ellipse Solid vs Dashed must render differently"
+    );
+    assert_ne!(
+        dash_renders[1].1, dash_renders[2].1,
+        "Ellipse Dashed vs Dotted must render differently"
+    );
+    assert_ne!(
+        dash_renders[0].1, dash_renders[3].1,
+        "Ellipse Solid vs Draw must render differently"
+    );
+
+    // Click all Font options (and verify all 4 font families render distinctly)
+    let mut font_renders = Vec::new();
+    for (lbl, expected) in [
+        ("Hand", FontFamily::Draw),
+        ("Sans", FontFamily::Sans),
+        ("Serif", FontFamily::Serif),
+        ("Mono", FontFamily::Mono),
+    ] {
+        click_inspector_label(lbl, 0, &ctx, &mut app, &mut t, &mut out);
+        assert_eq!(app.current_style.font, expected);
+        assert_eq!(
+            app.doc
+                .active_page()
+                .unwrap()
+                .shape("ellipse_1")
+                .unwrap()
+                .style
+                .font,
+            expected,
+            "clicking Font={lbl} did not update selected shape"
+        );
+        font_renders.push((lbl, snapshot_ellipse(&app)));
+    }
+    for i in 0..font_renders.len() {
+        for j in (i + 1)..font_renders.len() {
+            assert_ne!(
+                font_renders[i].1, font_renders[j].1,
+                "Font {} and {} must render visually differently",
+                font_renders[i].0, font_renders[j].0
+            );
+        }
+    }
+
+    // Selecting both shapes and changing Fill must preserve rect_blue's own Blue color
+    app.selected_ids.insert("rect_blue".into());
+    run_capture(&ctx, &mut app, &mut t);
+    click_inspector_label("Solid", 0, &ctx, &mut app, &mut t, &mut out);
+    let page = app.doc.active_page().unwrap();
+    assert_eq!(
+        page.shape("rect_blue").unwrap().style.fill,
+        FillStyle::Solid
+    );
+    assert_eq!(
+        page.shape("rect_blue").unwrap().style.color,
+        PaletteColor::Blue,
+        "changing Fill on multi-selection must not overwrite unrelated Color field"
+    );
+
+    // Single-selecting rect_blue must sync current_style to rect_blue
+    app.selected_ids.clear();
+    app.selected_ids.insert("rect_blue".into());
+    run_capture(&ctx, &mut app, &mut t);
+    assert_eq!(app.current_style.color, PaletteColor::Blue);
+    assert_eq!(app.current_style.font, FontFamily::Mono);
+}

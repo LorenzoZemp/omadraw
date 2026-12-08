@@ -13,12 +13,12 @@ use crate::model::geometry::{
     SnapGuide,
 };
 use crate::model::sketch::{
-    geo_fill_polygon, geo_stroke_polylines, hachure_lines_for_polygon, smooth_freehand_polyline,
-    styled_segment,
+    dash_lengths, dashed_polyline, geo_fill_polygon, geo_stroke_polylines,
+    hachure_lines_for_polygon, smooth_freehand_polyline, styled_segment,
 };
 use crate::model::{
     ArrowRouting, Arrowhead, Camera, CommentAnchor, DashStyle, Document, FillStyle, FontFamily,
-    Page, PaletteColor, Shape, ShapeKind, TextAlign, VerticalAlign,
+    GeoKind, Page, PaletteColor, Shape, ShapeKind, TextAlign, VerticalAlign,
 };
 use crate::omarchy::i18n::visual_text_auto;
 use crate::omarchy::ThemeSnapshot;
@@ -569,7 +569,15 @@ fn paint_shape(
                 (1.4 * vp.camera.zoom).max(1.0),
                 apply_opacity(theme.palette_color(shape.style.color), 0.55 * opacity),
             );
-            paint_rounded_stroke(painter, &screen_poly, border, true);
+            let border_strokes =
+                geo_stroke_polylines(&shape.id, GeoKind::Rectangle, *w, *h, shape.style.dash, 1.4);
+            let is_closed_solid = shape.style.dash == DashStyle::Solid;
+            for line in border_strokes {
+                if line.len() >= 2 {
+                    let spts: Vec<Pos2> = line.into_iter().map(to_screen_pt).collect();
+                    paint_rounded_stroke(painter, &spts, border, is_closed_solid);
+                }
+            }
 
             if !is_editing && !text.is_empty() {
                 let pad = 14.0;
@@ -666,23 +674,60 @@ fn paint_shape(
             } else if points.len() >= 2 {
                 let raw: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
                 let smooth = smooth_freehand_polyline(&raw, *is_closed);
-                let screen_pts: Vec<Pos2> = smooth.into_iter().map(to_screen_pt).collect();
-                if *is_closed {
+                let screen_pts: Vec<Pos2> = smooth.iter().copied().map(to_screen_pt).collect();
+                if smooth.len() >= 3 {
                     if let Some(fill) =
                         fill_color_for(theme, shape.style.color, shape.style.fill, opacity)
                     {
                         let center = to_screen_pt(local_b.center());
                         paint_polygon_filled(painter, &screen_pts, fill, center);
+                    } else if shape.style.fill == FillStyle::Pattern {
+                        let hachure = hachure_lines_for_polygon(&smooth, 9.0);
+                        let h_stroke = Stroke::new(
+                            (stroke_w * 0.65).max(1.0),
+                            apply_opacity(stroke_col, 0.48),
+                        );
+                        for (a, b) in hachure {
+                            paint_rounded_stroke(
+                                painter,
+                                &[to_screen_pt(a), to_screen_pt(b)],
+                                h_stroke,
+                                false,
+                            );
+                        }
                     }
                 }
-                paint_rounded_stroke(painter, &screen_pts, stroke, *is_closed);
+                match shape.style.dash {
+                    DashStyle::Dashed | DashStyle::Dotted => {
+                        let (d, g) = dash_lengths(shape.style.dash, shape.style.size.px());
+                        for sub in dashed_polyline(&smooth, d, g, *is_closed) {
+                            if sub.len() >= 2 {
+                                let pts: Vec<Pos2> = sub.into_iter().map(to_screen_pt).collect();
+                                paint_rounded_stroke(painter, &pts, stroke, false);
+                            }
+                        }
+                    }
+                    DashStyle::Draw | DashStyle::Solid => {
+                        paint_rounded_stroke(painter, &screen_pts, stroke, *is_closed);
+                    }
+                }
             }
         }
-        ShapeKind::Line { points } => {
-            if shape.style.dash == DashStyle::Solid {
+        ShapeKind::Line { points } => match shape.style.dash {
+            DashStyle::Solid => {
                 let spts: Vec<Pos2> = points.iter().copied().map(to_screen_pt).collect();
                 paint_rounded_stroke(painter, &spts, stroke, false);
-            } else {
+            }
+            DashStyle::Dashed | DashStyle::Dotted => {
+                let (d, g) = dash_lengths(shape.style.dash, shape.style.size.px());
+                for sub in dashed_polyline(points, d, g, false) {
+                    if sub.len() >= 2 {
+                        let spts: Vec<Pos2> = sub.into_iter().map(to_screen_pt).collect();
+                        paint_rounded_stroke(painter, &spts, stroke, false);
+                    }
+                }
+            }
+            DashStyle::Draw => {
                 for (idx, w) in points.windows(2).enumerate() {
                     let seg_seed = format!("{}_{idx}", shape.id);
                     for poly in styled_segment(
@@ -699,7 +744,7 @@ fn paint_shape(
                     }
                 }
             }
-        }
+        },
         ShapeKind::Arrow {
             start,
             end,
@@ -729,14 +774,9 @@ fn paint_shape(
             } else {
                 match shape.style.dash {
                     DashStyle::Dashed | DashStyle::Dotted => {
-                        let d = if shape.style.dash == DashStyle::Dashed {
-                            shape.style.size.px() * 3.5
-                        } else {
-                            shape.style.size.px() * 0.15
-                        };
-                        let g = shape.style.size.px() * 2.2;
-                        for seg in poly.windows(2) {
-                            for sub in crate::model::sketch::dashed_segment(seg[0], seg[1], d, g) {
+                        let (d, g) = dash_lengths(shape.style.dash, shape.style.size.px());
+                        for sub in dashed_polyline(&poly, d, g, false) {
+                            if sub.len() >= 2 {
                                 let pts: Vec<Pos2> = sub.into_iter().map(to_screen_pt).collect();
                                 paint_rounded_stroke(painter, &pts, stroke, false);
                             }

@@ -19,8 +19,9 @@ use crate::model::geometry::{
     ZOrderOp,
 };
 use crate::model::{
-    new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, Document,
-    DrawPoint, GeoKind, History, Shape, ShapeKind, ShapeStyle, TextAlign, VerticalAlign,
+    new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, DashStyle,
+    Document, DrawPoint, FillStyle, FontFamily, GeoKind, History, PaletteColor, Shape, ShapeKind,
+    ShapeStyle, StrokeSize, TextAlign, VerticalAlign,
 };
 use crate::omarchy::{
     read_clipboard_image, read_clipboard_text, write_clipboard_image, FilePicker, OmarchyTheme,
@@ -35,6 +36,15 @@ pub mod panels;
 pub mod shortcuts;
 
 use shortcuts::{handle_keyboard_shortcuts, inject_look_key, Tool};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StylePatch {
+    Color(PaletteColor),
+    Fill(FillStyle),
+    Dash(DashStyle),
+    Size(StrokeSize),
+    Font(FontFamily),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
@@ -171,6 +181,7 @@ pub struct OmadrawApp {
     pub selected_ids: HashSet<String>,
     pub hovered_shape_id: Option<String>,
     pub binding_target_id: Option<String>,
+    last_synced_single_selection: Option<String>,
 
     pub show_grid: bool,
     pub snap_to_grid: bool,
@@ -267,6 +278,7 @@ impl OmadrawApp {
             selected_ids: HashSet::new(),
             hovered_shape_id: None,
             binding_target_id: None,
+            last_synced_single_selection: None,
             show_grid: true,
             snap_to_grid: false,
             show_minimap: false,
@@ -750,19 +762,59 @@ impl OmadrawApp {
         }
     }
 
-    pub fn apply_style_to_selected(&mut self) {
+    /// Updates a single style attribute on `current_style` and any unlocked selected shapes
+    /// without clobbering unrelated style attributes in multi-selections.
+    pub fn apply_style_patch(&mut self, patch: StylePatch) {
+        let apply = |s: &mut ShapeStyle| match patch {
+            StylePatch::Color(c) => s.color = c,
+            StylePatch::Fill(f) => s.fill = f,
+            StylePatch::Dash(d) => s.dash = d,
+            StylePatch::Size(sz) => s.size = sz,
+            StylePatch::Font(ff) => s.font = ff,
+        };
+        apply(&mut self.current_style);
         if self.selected_ids.is_empty() {
+            return;
+        }
+        let sel = &self.selected_ids;
+        let would_change = self.doc.active_page().is_some_and(|p| {
+            p.shapes.iter().any(|s| {
+                if !sel.contains(&s.id) || s.is_locked {
+                    return false;
+                }
+                let mut next = s.style;
+                apply(&mut next);
+                next != s.style
+            })
+        });
+        if !would_change {
             return;
         }
         self.history.record(&self.doc);
         let sel = self.selected_ids.clone();
-        let style = self.current_style;
         if let Some(page) = self.doc.active_page_mut() {
             for s in &mut page.shapes {
                 if sel.contains(&s.id) && !s.is_locked {
-                    s.style = style;
+                    apply(&mut s.style);
                 }
             }
+        }
+    }
+
+    /// Syncs `current_style` from a newly single-selected shape so the Style Inspector reflects it.
+    fn sync_style_from_selection(&mut self) {
+        if self.selected_ids.len() == 1 {
+            let id = self.selected_ids.iter().next().cloned();
+            if self.last_synced_single_selection != id {
+                if let Some(sid) = &id {
+                    if let Some(shape) = self.doc.active_page().and_then(|p| p.shape(sid)) {
+                        self.current_style = shape.style;
+                    }
+                }
+                self.last_synced_single_selection = id;
+            }
+        } else {
+            self.last_synced_single_selection = None;
         }
     }
 
@@ -1170,6 +1222,7 @@ impl OmadrawApp {
     pub fn ui_frame(&mut self, ctx: &egui::Context) {
         self.poll_portal(ctx);
         self.pull_shared_board(ctx);
+        self.sync_style_from_selection();
 
         // Handle native window close intercept for unsaved changes.
         if ctx.input(|i| i.viewport().close_requested())

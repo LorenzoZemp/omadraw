@@ -156,25 +156,94 @@ pub fn styled_segment(
 }
 
 pub fn dashed_segment(a: [f32; 2], b: [f32; 2], dash_len: f32, gap_len: f32) -> Vec<Vec<[f32; 2]>> {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let total = (dx * dx + dy * dy).sqrt();
-    if total < 1e-3 {
-        return vec![];
+    dashed_polyline(&[a, b], dash_len, gap_len, false)
+}
+
+/// Walks continuous arc length along `pts` and splits it into dash/gap sub-polylines.
+/// Works seamlessly across curved/approximated closed polygons (e.g. Ellipse, Pill, Cloud)
+/// whose individual edges are shorter than `dash_len`.
+pub fn dashed_polyline(
+    pts: &[[f32; 2]],
+    dash_len: f32,
+    gap_len: f32,
+    closed: bool,
+) -> Vec<Vec<[f32; 2]>> {
+    if pts.len() < 2 {
+        return Vec::new();
     }
-    let ux = dx / total;
-    let uy = dy / total;
-    let step = (dash_len + gap_len).max(2.0);
+    let dash_len = dash_len.max(0.25);
+    let gap_len = gap_len.max(1.0);
+
     let mut out = Vec::new();
-    let mut dist = 0.0;
-    while dist < total {
-        let end = (dist + dash_len).min(total);
-        out.push(vec![
-            [a[0] + ux * dist, a[1] + uy * dist],
-            [a[0] + ux * end, a[1] + uy * end],
-        ]);
-        dist += step;
+    let mut cur: Vec<[f32; 2]> = Vec::new();
+    let mut in_dash = true;
+    let mut remaining = dash_len;
+    let mut dash_start_dir: Option<[f32; 2]> = None;
+
+    let push_finished_dash =
+        |cur: &mut Vec<[f32; 2]>, dir: Option<[f32; 2]>, out: &mut Vec<Vec<[f32; 2]>>| {
+            if cur.is_empty() {
+                return;
+            }
+            if cur.len() == 1 {
+                let d = dir.unwrap_or([1.0, 0.0]);
+                let p0 = cur[0];
+                cur.push([p0[0] + d[0] * 0.25, p0[1] + d[1] * 0.25]);
+            }
+            out.push(std::mem::take(cur));
+        };
+
+    let edge_count = if closed && pts.len() >= 3 {
+        pts.len()
+    } else {
+        pts.len() - 1
+    };
+
+    for i in 0..edge_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len < 1e-4 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let mut pos = 0.0;
+
+        while pos < len - 1e-4 {
+            let take = (len - pos).min(remaining);
+            let p0 = [a[0] + ux * pos, a[1] + uy * pos];
+            let p1 = [a[0] + ux * (pos + take), a[1] + uy * (pos + take)];
+            if in_dash {
+                if cur.is_empty() {
+                    cur.push(p0);
+                    dash_start_dir = Some([ux, uy]);
+                }
+                if cur.last().is_none_or(|&prev| dist_pt(prev, p1) >= 1e-3) {
+                    cur.push(p1);
+                }
+            }
+            pos += take;
+            remaining -= take;
+            if remaining <= 1e-4 {
+                if in_dash {
+                    push_finished_dash(&mut cur, dash_start_dir.take(), &mut out);
+                    in_dash = false;
+                    remaining = gap_len;
+                } else {
+                    in_dash = true;
+                    remaining = dash_len;
+                }
+            }
+        }
     }
+
+    if in_dash && !cur.is_empty() {
+        push_finished_dash(&mut cur, dash_start_dir.take(), &mut out);
+    }
+
     out
 }
 
@@ -311,21 +380,8 @@ pub fn geo_stroke_polylines(
             out.push(closed);
         }
         DashStyle::Dashed | DashStyle::Dotted => {
-            let d = if dash == DashStyle::Dashed {
-                stroke_px * 3.5
-            } else {
-                stroke_px * 0.15
-            };
-            let g = if dash == DashStyle::Dashed {
-                stroke_px * 2.5
-            } else {
-                stroke_px * 2.2
-            };
-            for i in 0..base.len() {
-                let a = base[i];
-                let b = base[(i + 1) % base.len()];
-                out.extend(dashed_segment(a, b, d, g));
-            }
+            let (d, g) = dash_lengths(dash, stroke_px);
+            out.extend(dashed_polyline(&base, d, g, true));
         }
         DashStyle::Draw => {
             let mut rng = Rng::from_seed(seed);
@@ -616,4 +672,37 @@ pub fn hachure_lines_for_polygon(poly: &[[f32; 2]], spacing: f32) -> Vec<([f32; 
         y += spacing;
     }
     out
+}
+
+/// Returns `(dash_len, gap_len)` in world pixels for `DashStyle::Dashed` or `DashStyle::Dotted`.
+pub fn dash_lengths(dash: DashStyle, stroke_px: f32) -> (f32, f32) {
+    match dash {
+        DashStyle::Dotted => (stroke_px * 0.25, stroke_px * 2.2),
+        _ => (stroke_px * 3.5, stroke_px * 2.5),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashed_polyline_splits_curved_ellipse_into_dashes() {
+        let ellipse = geo_outline_polygon(GeoKind::Ellipse, 200.0, 140.0);
+        let dashes =
+            geo_stroke_polylines("e1", GeoKind::Ellipse, 200.0, 140.0, DashStyle::Dashed, 3.0);
+        assert!(
+            dashes.len() >= 10,
+            "expected multiple distinct dashes around 64-vertex ellipse, got {} (vertices {})",
+            dashes.len(),
+            ellipse.len()
+        );
+        let dots =
+            geo_stroke_polylines("e1", GeoKind::Ellipse, 200.0, 140.0, DashStyle::Dotted, 3.0);
+        assert!(
+            dots.len() >= 25,
+            "expected many dots around 64-vertex ellipse, got {}",
+            dots.len()
+        );
+    }
 }

@@ -12,7 +12,7 @@ use crate::omarchy::ThemeSnapshot;
 use crate::render::{comment_pin_world_pos, ViewportTransform};
 
 use super::shortcuts::{Tool, SHORTCUT_DOCS};
-use super::OmadrawApp;
+use super::{OmadrawApp, StylePatch};
 
 mod icons {
     use super::Tool;
@@ -850,7 +850,7 @@ pub fn show_style_inspector(
         base_offset
     };
     let top_y = panel_offset.y;
-    let max_panel_w = (layout.avail_w - 28.0).clamp(180.0, 226.0);
+    let panel_w = (layout.avail_w - 48.0).clamp(168.0, 206.0);
     let max_scroll_h = (layout.screen.height() - top_y - layout.bottom_clearance - 20.0).max(80.0);
 
     let area_resp = egui::Area::new(Id::new("omadraw_style_inspector"))
@@ -863,11 +863,11 @@ pub fn show_style_inspector(
         })
         .show(ctx, |ui| {
             panel_frame(snap).show(ui, |ui| {
-                ui.set_max_width(max_panel_w);
+                ui.set_width(panel_w);
                 egui::ScrollArea::vertical()
                     .max_height(max_scroll_h)
                     .show(ui, |ui| {
-                        show_style_inspector_contents(app, ui, snap);
+                        show_style_inspector_contents(app, ui, snap, panel_w);
                     });
             });
         });
@@ -877,10 +877,16 @@ pub fn show_style_inspector(
     }
 }
 
-fn show_style_inspector_contents(app: &mut OmadrawApp, ui: &mut egui::Ui, snap: &ThemeSnapshot) {
+fn show_style_inspector_contents(
+    app: &mut OmadrawApp,
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    panel_w: f32,
+) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        let mut style_changed = false;
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        let half_w = ((panel_w - 6.0) * 0.5).floor();
+        let quarter_w = ((panel_w - 18.0) * 0.25).floor();
 
         // Color swatches (5x2 grid)
         let palette = [
@@ -925,62 +931,68 @@ fn show_style_inspector_contents(app: &mut OmadrawApp, ui: &mut egui::Ui, snap: 
                         );
                     }
                     if resp.clicked() {
-                        app.current_style.color = pc;
-                        style_changed = true;
+                        app.apply_style_patch(StylePatch::Color(pc));
                     }
                 }
             });
         }
 
-        // Fill
+        // Fill (2x2 uniform grid)
         ui.label(
             RichText::new(app.t("style.fill"))
                 .size(11.5)
                 .color(snap.readable_muted()),
         );
-        ui.horizontal_wrapped(|ui| {
-            for (f, key) in [
-                (FillStyle::None, "style.fill.none"),
-                (FillStyle::Semi, "style.fill.semi"),
-                (FillStyle::Solid, "style.fill.solid"),
-                (FillStyle::Pattern, "style.fill.pattern"),
-            ] {
-                let active = app.current_style.fill == f;
-                if style_chip(ui, snap, &app.t(key), active).clicked() {
-                    app.current_style.fill = f;
-                    style_changed = true;
+        let fills = [
+            (FillStyle::None, "style.fill.none"),
+            (FillStyle::Semi, "style.fill.semi"),
+            (FillStyle::Solid, "style.fill.solid"),
+            (FillStyle::Pattern, "style.fill.pattern"),
+        ];
+        for row in fills.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &(f, key) in row {
+                    let active = app.current_style.fill == f;
+                    if style_chip_sized(ui, snap, &app.t(key), active, half_w).clicked() {
+                        app.apply_style_patch(StylePatch::Fill(f));
+                    }
                 }
-            }
-        });
+            });
+        }
 
-        // Dash
+        // Dash (2x2 uniform grid)
         ui.label(
             RichText::new(app.t("style.dash"))
                 .size(11.5)
                 .color(snap.readable_muted()),
         );
-        ui.horizontal_wrapped(|ui| {
-            for (d, key) in [
-                (DashStyle::Draw, "style.dash.draw"),
-                (DashStyle::Solid, "style.dash.solid"),
-                (DashStyle::Dashed, "style.dash.dashed"),
-                (DashStyle::Dotted, "style.dash.dotted"),
-            ] {
-                let active = app.current_style.dash == d;
-                if style_chip(ui, snap, &app.t(key), active).clicked() {
-                    app.current_style.dash = d;
-                    style_changed = true;
+        let dashes = [
+            (DashStyle::Draw, "style.dash.draw"),
+            (DashStyle::Solid, "style.dash.solid"),
+            (DashStyle::Dashed, "style.dash.dashed"),
+            (DashStyle::Dotted, "style.dash.dotted"),
+        ];
+        for row in dashes.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &(d, key) in row {
+                    let active = app.current_style.dash == d;
+                    if style_chip_sized(ui, snap, &app.t(key), active, half_w).clicked() {
+                        app.apply_style_patch(StylePatch::Dash(d));
+                    }
                 }
-            }
-        });
+            });
+        }
 
-        // Size
+        // Size (4-across uniform row)
         ui.label(
             RichText::new(app.t("style.size"))
                 .size(11.5)
                 .color(snap.readable_muted()),
         );
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             for (sz, lbl) in [
                 (StrokeSize::S, "S"),
                 (StrokeSize::M, "M"),
@@ -988,39 +1000,37 @@ fn show_style_inspector_contents(app: &mut OmadrawApp, ui: &mut egui::Ui, snap: 
                 (StrokeSize::XL, "XL"),
             ] {
                 let active = app.current_style.size == sz;
-                if style_chip(ui, snap, lbl, active).clicked() {
-                    app.current_style.size = sz;
-                    style_changed = true;
+                if style_chip_sized(ui, snap, lbl, active, quarter_w).clicked() {
+                    app.apply_style_patch(StylePatch::Size(sz));
                 }
             }
         });
 
-        // Font
+        // Font (2x2 uniform grid)
         ui.label(
             RichText::new(app.t("style.font"))
                 .size(11.5)
                 .color(snap.readable_muted()),
         );
-        ui.horizontal_wrapped(|ui| {
-            for (ff, key) in [
-                (FontFamily::Draw, "style.font.draw"),
-                (FontFamily::Sans, "style.font.sans"),
-                (FontFamily::Serif, "style.font.serif"),
-                (FontFamily::Mono, "style.font.mono"),
-            ] {
-                let active = app.current_style.font == ff;
-                if style_chip(ui, snap, &app.t(key), active).clicked() {
-                    app.current_style.font = ff;
-                    style_changed = true;
+        let fonts = [
+            (FontFamily::Draw, "style.font.draw"),
+            (FontFamily::Sans, "style.font.sans"),
+            (FontFamily::Serif, "style.font.serif"),
+            (FontFamily::Mono, "style.font.mono"),
+        ];
+        for row in fonts.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &(ff, key) in row {
+                    let active = app.current_style.font == ff;
+                    if style_chip_sized(ui, snap, &app.t(key), active, half_w).clicked() {
+                        app.apply_style_patch(StylePatch::Font(ff));
+                    }
                 }
-            }
-        });
-
-        if style_changed {
-            app.apply_style_to_selected();
+            });
         }
 
-        // Contextual selection actions
+        // Contextual selection actions (clean 2-column rows)
         if !app.selected_ids.is_empty() {
             ui.separator();
             let sel_n = app.selected_ids.len() as i64;
@@ -1029,34 +1039,56 @@ fn show_style_inspector_contents(app: &mut OmadrawApp, ui: &mut egui::Ui, snap: 
                     .size(11.5)
                     .color(snap.accent()),
             );
-            ui.horizontal_wrapped(|ui| {
-                if sel_n >= 2 && style_chip(ui, snap, &app.t("edit.group"), false).clicked() {
-                    app.group_selected();
+            #[derive(Clone, Copy)]
+            enum SelAction {
+                Group,
+                Front,
+                Back,
+                AlignLeft,
+                AlignCenter,
+                DistributeH,
+                Lock,
+                Delete,
+            }
+            let mut actions: Vec<(String, SelAction)> = Vec::new();
+            if sel_n >= 2 {
+                actions.push((app.t("edit.group"), SelAction::Group));
+            }
+            actions.push((app.t("edit.bring_to_front"), SelAction::Front));
+            actions.push((app.t("edit.send_to_back"), SelAction::Back));
+            if sel_n >= 2 {
+                actions.push((app.t("edit.align_left"), SelAction::AlignLeft));
+                actions.push((app.t("edit.align_center"), SelAction::AlignCenter));
+            }
+            if sel_n >= 3 {
+                actions.push((app.t("edit.distribute_h"), SelAction::DistributeH));
+            }
+            actions.push((app.t("edit.lock"), SelAction::Lock));
+            actions.push((app.t("edit.delete"), SelAction::Delete));
+
+            let mut clicked_action = None;
+            for row in actions.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (label, act) in row {
+                        if style_chip_sized(ui, snap, label, false, half_w).clicked() {
+                            clicked_action = Some(*act);
+                        }
+                    }
+                });
+            }
+            if let Some(act) = clicked_action {
+                match act {
+                    SelAction::Group => app.group_selected(),
+                    SelAction::Front => app.apply_z_order(ZOrderOp::Front),
+                    SelAction::Back => app.apply_z_order(ZOrderOp::Back),
+                    SelAction::AlignLeft => app.align_selected(AlignOp::Left),
+                    SelAction::AlignCenter => app.align_selected(AlignOp::CenterX),
+                    SelAction::DistributeH => app.distribute_selected(Axis::Horizontal),
+                    SelAction::Lock => app.toggle_lock_selected(),
+                    SelAction::Delete => app.delete_selected(),
                 }
-                if style_chip(ui, snap, &app.t("edit.bring_to_front"), false).clicked() {
-                    app.apply_z_order(ZOrderOp::Front);
-                }
-                if style_chip(ui, snap, &app.t("edit.send_to_back"), false).clicked() {
-                    app.apply_z_order(ZOrderOp::Back);
-                }
-                if sel_n >= 2 && style_chip(ui, snap, &app.t("edit.align_left"), false).clicked() {
-                    app.align_selected(AlignOp::Left);
-                }
-                if sel_n >= 2 && style_chip(ui, snap, &app.t("edit.align_center"), false).clicked()
-                {
-                    app.align_selected(AlignOp::CenterX);
-                }
-                if sel_n >= 3 && style_chip(ui, snap, &app.t("edit.distribute_h"), false).clicked()
-                {
-                    app.distribute_selected(Axis::Horizontal);
-                }
-                if style_chip(ui, snap, &app.t("edit.lock"), false).clicked() {
-                    app.toggle_lock_selected();
-                }
-                if style_chip(ui, snap, &app.t("edit.delete"), false).clicked() {
-                    app.delete_selected();
-                }
-            });
+            }
         }
     });
 }
@@ -1067,18 +1099,49 @@ fn style_chip(
     label: &str,
     active: bool,
 ) -> egui::Response {
+    style_chip_impl(ui, snap, label, active, None)
+}
+
+fn style_chip_sized(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    label: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    style_chip_impl(ui, snap, label, active, Some(width))
+}
+
+fn style_chip_impl(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    label: &str,
+    active: bool,
+    width: Option<f32>,
+) -> egui::Response {
     let text = RichText::new(label).size(11.5).color(if active {
         snap.accent_foreground()
     } else {
         snap.foreground()
     });
-    let btn = Button::new(text)
+    let mut btn = Button::new(text)
         .fill(if active {
             snap.accent()
         } else {
             snap.background()
         })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if active {
+                snap.accent()
+            } else {
+                snap.surface_border()
+            },
+        ))
         .corner_radius(CornerRadius::same(snap.radius.min(4)));
+    if let Some(w) = width {
+        btn = btn.min_size(Vec2::new(w, 24.0));
+    }
     ui.add(btn)
 }
 

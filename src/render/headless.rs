@@ -27,11 +27,33 @@ pub fn install_fonts(ctx: &egui::Context) {
 
     let candidates: &[(&str, &[&str])] = &[
         (
+            "draw_hand",
+            &[
+                "/usr/share/fonts/TTF/Caveat-Regular.ttf",
+                "/usr/share/fonts/truetype/caveat/Caveat-Regular.ttf",
+                "/usr/share/fonts/TTF/Kalam-Regular.ttf",
+                "/usr/share/fonts/TTF/ComicNeue-Regular.ttf",
+                "/usr/share/fonts/TTF/Virgil.ttf",
+                "/usr/share/fonts/noto/NotoSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/noto/NotoSans-Italic.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+                "/usr/share/fonts/Adwaita/AdwaitaSans-Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+            ],
+        ),
+        (
             "noto_sans",
             &[
                 "/usr/share/fonts/noto/NotoSans-Regular.ttf",
                 "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
                 "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ],
         ),
         (
@@ -48,14 +70,19 @@ pub fn install_fonts(ctx: &egui::Context) {
                 "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
                 "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
                 "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
             ],
         ),
         (
             "liberation_mono",
             &[
                 "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
                 "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
                 "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             ],
         ),
         (
@@ -85,14 +112,16 @@ pub fn install_fonts(ctx: &egui::Context) {
     let has = |n: &str| loaded.contains(&n);
 
     if has("noto_sans") {
-        if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "noto_sans".to_string());
-        }
+        defs.families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "noto_sans".to_string());
     }
     if has("liberation_mono") {
-        if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
-            list.insert(0, "liberation_mono".to_string());
-        }
+        defs.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "liberation_mono".to_string());
     }
 
     let mut draw_family = defs
@@ -100,6 +129,9 @@ pub fn install_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    if has("draw_hand") {
+        draw_family.insert(0, "draw_hand".to_string());
+    }
     let mut serif_family = defs
         .families
         .get(&FontFamily::Proportional)
