@@ -237,7 +237,11 @@ fn draw_corner_radius(geo: GeoKind, w: f32, h: f32) -> f32 {
 }
 
 /// Fillets every corner of a closed polygon with tangent-continuous quadratic Bezier arcs.
-pub fn round_polygon_corners(poly: &[[f32; 2]], max_radius: f32, arc_steps: usize) -> Vec<[f32; 2]> {
+pub fn round_polygon_corners(
+    poly: &[[f32; 2]],
+    max_radius: f32,
+    arc_steps: usize,
+) -> Vec<[f32; 2]> {
     let n = poly.len();
     if n < 3 || max_radius < 0.5 || arc_steps == 0 {
         return poly.to_vec();
@@ -364,7 +368,8 @@ fn sketchy_ellipse(rng: &mut Rng, w: f32, h: f32, roughness: f32) -> Vec<[f32; 2
     let mut pts = Vec::with_capacity(steps + overlap + 1);
     for i in 0..=(steps + overlap) {
         let a = (i as f32 / steps as f32) * std::f32::consts::TAU + start_angle;
-        let mod_r = amp_r * (c1 * (2.0 * a + p1).sin() + c2 * (3.0 * a + p2).sin() + c3 * (a + p3).sin());
+        let mod_r =
+            amp_r * (c1 * (2.0 * a + p1).sin() + c2 * (3.0 * a + p2).sin() + c3 * (a + p3).sin());
         pts.push([cx + (rx + mod_r) * a.cos(), cy + (ry + mod_r) * a.sin()]);
     }
     pts
@@ -405,7 +410,10 @@ fn sketchy_closed_curve(rng: &mut Rng, base: &[[f32; 2]], roughness: f32) -> Vec
         let ny = -tx / tlen;
 
         let theta = (cum_len[i] / total_len) * std::f32::consts::TAU;
-        let off = amp * (c1 * (2.0 * theta + p1).sin() + c2 * (3.0 * theta + p2).sin() + c3 * (theta + p3).sin());
+        let off = amp
+            * (c1 * (2.0 * theta + p1).sin()
+                + c2 * (3.0 * theta + p2).sin()
+                + c3 * (theta + p3).sin());
         pts.push([base[i][0] + nx * off, base[i][1] + ny * off]);
     }
     pts
@@ -471,8 +479,14 @@ fn sketchy_rounded_polygon(
             let amp = (edge_len * 0.0055).clamp(0.3, 1.4) * roughness;
             let bow = rng.signed() * amp;
             let skew = rng.signed() * amp * 0.35;
-            let c1 = [a[0] + dx * 0.33 + nx * (bow + skew), a[1] + dy * 0.33 + ny * (bow + skew)];
-            let c2 = [a[0] + dx * 0.67 + nx * (bow - skew), a[1] + dy * 0.67 + ny * (bow - skew)];
+            let c1 = [
+                a[0] + dx * 0.33 + nx * (bow + skew),
+                a[1] + dy * 0.33 + ny * (bow + skew),
+            ];
+            let c2 = [
+                a[0] + dx * 0.67 + nx * (bow - skew),
+                a[1] + dy * 0.67 + ny * (bow - skew),
+            ];
             let edge_steps = ((edge_len / 14.0).ceil() as usize).clamp(4, 20);
             for s in 1..=edge_steps {
                 let t = s as f32 / edge_steps as f32;

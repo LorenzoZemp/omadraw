@@ -828,9 +828,7 @@ fn icon_label_chip(
     let (bg, fg) = chip_colors(snap, active, resp.hovered());
     ui.painter().rect_filled(rect, cr, bg);
 
-    let icon_galley = ui
-        .painter()
-        .layout_no_wrap(icon.to_string(), icon_font, fg);
+    let icon_galley = ui.painter().layout_no_wrap(icon.to_string(), icon_font, fg);
     let ib = galley_visual_bounds(&icon_galley);
     let icon_center = Pos2::new(rect.min.x + pad_x + ib.width() * 0.5, rect.center().y);
     ui.painter()
@@ -906,15 +904,8 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
-                        if icon_chip(
-                            ui,
-                            snap,
-                            icons::minus(),
-                            12.5,
-                            Vec2::new(22.0, 22.0),
-                            false,
-                        )
-                        .clicked()
+                        if icon_chip(ui, snap, icons::minus(), 12.5, Vec2::new(22.0, 22.0), false)
+                            .clicked()
                         {
                             app.zoom_by(1.0 / 1.2);
                         }
@@ -924,15 +915,8 @@ pub fn show_zoom_pill(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSna
                         {
                             app.zoom_reset();
                         }
-                        if icon_chip(
-                            ui,
-                            snap,
-                            icons::plus(),
-                            12.5,
-                            Vec2::new(22.0, 22.0),
-                            false,
-                        )
-                        .clicked()
+                        if icon_chip(ui, snap, icons::plus(), 12.5, Vec2::new(22.0, 22.0), false)
+                            .clicked()
                         {
                             app.zoom_by(1.2);
                         }

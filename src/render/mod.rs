@@ -629,7 +629,12 @@ fn paint_shape(
             points, is_closed, ..
         } => {
             if points.len() == 1 {
-                paint_rounded_stroke(painter, &[to_screen(points[0].x, points[0].y)], stroke, false);
+                paint_rounded_stroke(
+                    painter,
+                    &[to_screen(points[0].x, points[0].y)],
+                    stroke,
+                    false,
+                );
             } else if points.len() >= 2 {
                 let raw: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
                 let smooth = smooth_freehand_polyline(&raw, *is_closed);
@@ -887,7 +892,8 @@ fn paint_rounded_stroke(painter: &Painter, pts: &[Pos2], stroke: Stroke, closed:
                 });
             }
             for i in 0..(dirs.len() as u32 - 1) {
-                mesh.indices.extend_from_slice(&[c_idx, in_base + i, in_base + i + 1]);
+                mesh.indices
+                    .extend_from_slice(&[c_idx, in_base + i, in_base + i + 1]);
                 mesh.indices.extend_from_slice(&[
                     in_base + i,
                     out_base + i,
@@ -973,14 +979,8 @@ fn paint_rounded_stroke(painter: &Painter, pts: &[Pos2], stroke: Stroke, closed:
             mesh.indices
                 .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             // Top AA quad
-            mesh.indices.extend_from_slice(&[
-                base,
-                base + 4,
-                base + 5,
-                base,
-                base + 5,
-                base + 1,
-            ]);
+            mesh.indices
+                .extend_from_slice(&[base, base + 4, base + 5, base, base + 5, base + 1]);
             // Bottom AA quad
             mesh.indices.extend_from_slice(&[
                 base + 3,

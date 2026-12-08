@@ -226,14 +226,7 @@ fn deterministic_sketch_and_hachure() {
     assert_eq!(p1.len(), 2); // 2 smooth continuous rounded-corner loops
     assert!(p1[0].len() > 20 && p1[1].len() > 20);
 
-    let pill = geo_stroke_polylines(
-        "pill_1",
-        GeoKind::Pill,
-        160.0,
-        60.0,
-        DashStyle::Draw,
-        3.5,
-    );
+    let pill = geo_stroke_polylines("pill_1", GeoKind::Pill, 160.0, 60.0, DashStyle::Draw, 3.5);
     assert_eq!(pill.len(), 2);
     assert!(pill[0].len() > 40);
 
