@@ -2,5 +2,6 @@
 *.png
 !docs/screenshot.png
 !share/omadraw.png
+!share/omadraw-64.png
 .DS_Store
 AGENTS.md

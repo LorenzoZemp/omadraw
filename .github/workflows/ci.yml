@@ -24,7 +24,9 @@ jobs:
             libegl1-mesa-dev \
             pkg-config \
             fonts-noto-core \
-            fonts-noto-ui-core
+            fonts-noto-ui-core \
+            fonts-liberation \
+            fonts-dejavu-core
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

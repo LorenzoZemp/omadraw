@@ -11,8 +11,13 @@ use omadraw::ui::{render_window_png, OmadrawApp};
 
 fn install_crash_logger() {
     std::panic::set_hook(Box::new(|info| {
-        let bt = std::backtrace::Backtrace::force_capture();
-        let msg = format!("omadraw panic: {info}\n{bt}\n");
+        #[cfg(debug_assertions)]
+        let msg = {
+            let bt = std::backtrace::Backtrace::force_capture();
+            format!("omadraw panic: {info}\n{bt}\n")
+        };
+        #[cfg(not(debug_assertions))]
+        let msg = format!("omadraw panic: {info}\n");
         eprintln!("{msg}");
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let log_dir = home.join(".local/state/omadraw");
@@ -144,10 +149,9 @@ fn main() {
 }
 
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
-    const ICON_BYTES: &[u8] = include_bytes!("../share/omadraw.png");
+    const ICON_BYTES: &[u8] = include_bytes!("../share/omadraw-64.png");
     let decoded = image::load_from_memory(ICON_BYTES).ok()?;
-    let resized = decoded.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
-    let rgba = resized.to_rgba8();
+    let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     Some(Arc::new(egui::IconData {
         rgba: rgba.into_raw(),

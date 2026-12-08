@@ -6,7 +6,7 @@ A fast, native Rust infinite-canvas and diagramming app inspired by [tldraw](htt
 
 ## Features
 
-- **Native Speed & Small Binary**: Single 11 MB Rust binary (`eframe`/`egui` GPU canvas + shared offscreen rasterizer and standalone SVG exporter).
+- **Native Speed & Small Binary**: Single 4.8 MB Rust binary (`eframe`/`egui` GPU canvas + shared offscreen rasterizer and standalone SVG exporter).
 - **Live Omarchy Integration**:
   - Follows `~/.local/state/omarchy/current/theme/colors.toml` (light & dark themes) live.
   - Follows Hyprland's `decoration:rounding` via `hyprctl` and Hyprland's `configreloaded` socket event.
