@@ -701,6 +701,7 @@ fn unsaved_changes_modal_has_readable_foreground_text_on_dark_theme() {
     let dark_toml =
         "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\nmuted = \"#4a4a52\"\n";
     let (_d, mut app) = make_app(dark_toml, "en");
+    app.show_grid = false;
     let snap = app.theme.snapshot();
 
     // Open the Unsaved Changes modal on a dark theme with bright yellow accent.
@@ -736,4 +737,185 @@ fn unsaved_changes_modal_has_readable_foreground_text_on_dark_theme() {
         bright_text_pixels > 40,
         "expected bright readable text pixels in Unsaved Changes modal, found {bright_text_pixels}"
     );
+}
+
+#[test]
+fn eraser_preview_drops_opacity_before_delete_and_cancels_on_escape() {
+    use omadraw::model::{FillStyle, PaletteColor, ShapeStyle};
+    use omadraw::render::headless::render_egui_ui_png;
+    use omadraw::ui::DragInteraction;
+
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    app.show_grid = false;
+    let snap = app.theme.snapshot();
+    let bg = snap.background();
+
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+        page.shapes.clear();
+        let mut target = Shape::new(
+            "erase_target",
+            -80.0,
+            -50.0,
+            ShapeKind::Geo {
+                geo: GeoKind::Rectangle,
+                w: 160.0,
+                h: 100.0,
+                text: String::new(),
+                align: TextAlign::Middle,
+                vertical_align: VerticalAlign::Middle,
+            },
+        );
+        target.style = ShapeStyle {
+            color: PaletteColor::Blue,
+            fill: FillStyle::Solid,
+            ..Default::default()
+        };
+        page.shapes.push(target);
+    }
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    let center = egui::pos2(640.0, 400.0);
+    for _ in 0..2 {
+        step_ui(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(center)],
+        );
+    }
+
+    let canvas_c = app.last_canvas_rect.center();
+    // Sample inside the 160x100 rectangle away from the horizontal eraser trail and center triangle-fan seam.
+    let sample_px = ((canvas_c.x - 17.0) as u32, (canvas_c.y - 19.0) as u32);
+    let render_center_pixel = |app: &mut OmadrawApp| -> [u8; 3] {
+        let img = render_egui_ui_png(1280, 800, 1.0, bg, 1, |c| app.ui_frame(c));
+        let p = img.get_pixel(sample_px.0, sample_px.1);
+        [p[0], p[1], p[2]]
+    };
+    let dist_to_bg = |rgb: [u8; 3]| -> i32 {
+        (rgb[0] as i32 - bg.r() as i32).abs()
+            + (rgb[1] as i32 - bg.g() as i32).abs()
+            + (rgb[2] as i32 - bg.b() as i32).abs()
+    };
+
+    let full_rgb = render_center_pixel(&mut app);
+    let full_delta = dist_to_bg(full_rgb);
+    assert!(full_delta > 150, "baseline solid shape should be vivid");
+
+    // Switch to Eraser tool ('E'), press and drag across the rectangle without releasing.
+    app.tool = Tool::Eraser;
+    let p_start = egui::pos2(canvas_c.x - 140.0, canvas_c.y);
+    let p_end = egui::pos2(canvas_c.x + 140.0, canvas_c.y);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(p_start),
+            egui::Event::PointerButton {
+                pos: p_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(p_end)],
+    );
+
+    // Shape must still exist while dragging, and be queued in Erase::hit_ids.
+    assert_eq!(app.doc.active_page().unwrap().shapes.len(), 1);
+    match &app.interaction {
+        Some(DragInteraction::Erase { hit_ids, .. }) => {
+            assert!(
+                hit_ids.contains("erase_target"),
+                "eraser sweep must mark crossed shape in hit_ids"
+            );
+        }
+        _ => panic!("expected DragInteraction::Erase"),
+    }
+
+    // Rendered pixel inside the crossed shape must visibly dim toward canvas background.
+    let dimmed_rgb = render_center_pixel(&mut app);
+    let dimmed_delta = dist_to_bg(dimmed_rgb);
+    assert!(
+        dimmed_delta < (full_delta * 2) / 3,
+        "crossed shape opacity should drop noticeably: full_rgb={full_rgb:?} (delta={full_delta}), dimmed_rgb={dimmed_rgb:?} (delta={dimmed_delta})"
+    );
+
+    // Pressing Escape cancels erase and restores full opacity.
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.interaction.is_none());
+    assert_eq!(app.doc.active_page().unwrap().shapes.len(), 1);
+    let restored_delta = dist_to_bg(render_center_pixel(&mut app));
+    assert!(
+        (restored_delta - full_delta).abs() <= 6,
+        "Escape should restore full opacity: full={full_delta}, restored={restored_delta}"
+    );
+
+    // Drag across again and release -> deletes shape, and undo brings it back.
+    app.tool = Tool::Eraser;
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(p_start),
+            egui::Event::PointerButton {
+                pos: p_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(p_end)],
+    );
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerButton {
+            pos: p_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.doc.active_page().unwrap().shapes.len(), 0);
+    app.undo();
+    assert_eq!(app.doc.active_page().unwrap().shapes.len(), 1);
 }

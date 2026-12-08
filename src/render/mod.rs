@@ -99,6 +99,7 @@ impl ViewportTransform {
 }
 
 static EMPTY_SELECTED: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+const ERASING_OPACITY_FACTOR: f32 = 0.22;
 
 /// Interactive overlays and visibility toggles passed to `paint_canvas`.
 pub struct RenderOptions<'a> {
@@ -107,6 +108,7 @@ pub struct RenderOptions<'a> {
     pub show_selection: bool,
     pub show_comments: bool,
     pub selected_ids: &'a HashSet<String>,
+    pub erasing_ids: &'a HashSet<String>,
     pub hovered_shape_id: Option<&'a str>,
     pub binding_target_id: Option<&'a str>,
     pub editing_shape_id: Option<&'a str>,
@@ -126,6 +128,7 @@ impl<'a> Default for RenderOptions<'a> {
             show_selection: false,
             show_comments: false,
             selected_ids: &EMPTY_SELECTED,
+            erasing_ids: &EMPTY_SELECTED,
             hovered_shape_id: None,
             binding_target_id: None,
             editing_shape_id: None,
@@ -221,13 +224,29 @@ pub fn paint_canvas(
             continue;
         }
         let is_editing = opts.editing_shape_id == Some(shape.id.as_str());
+        let opacity_scale = if opts.erasing_ids.contains(&shape.id) {
+            ERASING_OPACITY_FACTOR
+        } else {
+            1.0
+        };
         paint_shape(
-            &clipped, ctx, vp, doc, page, shape, theme, textures, is_editing,
+            &clipped,
+            ctx,
+            vp,
+            doc,
+            page,
+            shape,
+            theme,
+            textures,
+            is_editing,
+            opacity_scale,
         );
     }
 
     if let Some(draft) = opts.draft_shape {
-        paint_shape(&clipped, ctx, vp, doc, page, draft, theme, textures, false);
+        paint_shape(
+            &clipped, ctx, vp, doc, page, draft, theme, textures, false, 1.0,
+        );
     }
 
     // 4. Binding target highlight halo
@@ -248,7 +267,7 @@ pub fn paint_canvas(
     // 5. Hovered outline
     if opts.show_selection {
         if let Some(hid) = opts.hovered_shape_id {
-            if !opts.selected_ids.contains(hid) {
+            if !opts.selected_ids.contains(hid) && !opts.erasing_ids.contains(hid) {
                 if let Some(hs) = page.shape(hid) {
                     let r = vp.world_aabb_to_screen(shape_world_bounds(page, hs));
                     clipped.rect_stroke(
@@ -418,6 +437,7 @@ fn paint_shape(
     theme: &ThemeSnapshot,
     textures: &mut TextureCache,
     is_editing: bool,
+    opacity_scale: f32,
 ) {
     let origin = shape_world_origin(page, shape);
     let local_b = shape_local_bounds(page, shape);
@@ -435,7 +455,8 @@ fn paint_shape(
     };
     let to_screen_pt = |lp: [f32; 2]| to_screen(lp[0], lp[1]);
 
-    let stroke_col = apply_opacity(theme.palette_color(shape.style.color), shape.opacity);
+    let opacity = (shape.opacity * opacity_scale).clamp(0.0, 1.0);
+    let stroke_col = apply_opacity(theme.palette_color(shape.style.color), opacity);
     let stroke_w = (shape.style.size.px() * vp.camera.zoom).max(1.0);
     let stroke = Stroke::new(stroke_w, stroke_col);
 
@@ -451,8 +472,7 @@ fn paint_shape(
             let poly = geo_fill_polygon(*geo, *w, *h, shape.style.dash);
             let screen_poly: Vec<Pos2> = poly.iter().copied().map(to_screen_pt).collect();
 
-            if let Some(fill) =
-                fill_color_for(theme, shape.style.color, shape.style.fill, shape.opacity)
+            if let Some(fill) = fill_color_for(theme, shape.style.color, shape.style.fill, opacity)
             {
                 paint_polygon_filled(
                     painter,
@@ -493,7 +513,7 @@ fn paint_shape(
             if !is_editing && !text.is_empty() {
                 let text_col = apply_opacity(
                     label_color_on_fill(theme, shape.style.color, shape.style.fill),
-                    shape.opacity,
+                    opacity,
                 );
                 let pad = 12.0;
                 let box_w = ((*w - pad * 2.0) * vp.camera.zoom).max(20.0);
@@ -520,14 +540,15 @@ fn paint_shape(
                 .iter()
                 .map(|p| to_screen_pt([p[0] + 4.0, p[1] + 5.0]))
                 .collect();
+            let shadow_alpha = ((if theme.light { 35.0 } else { 85.0 }) * opacity).round() as u8;
             paint_polygon_filled(
                 painter,
                 &shadow_poly,
-                Color32::from_rgba_unmultiplied(0, 0, 0, if theme.light { 35 } else { 85 }),
+                Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
                 to_screen_pt([*w * 0.5 + 4.0, *h * 0.5 + 5.0]),
             );
 
-            let bg = apply_opacity(theme.note_bg(shape.style.color), shape.opacity);
+            let bg = apply_opacity(theme.note_bg(shape.style.color), opacity);
             paint_polygon_filled(
                 painter,
                 &screen_poly,
@@ -536,7 +557,7 @@ fn paint_shape(
             );
             let border = Stroke::new(
                 (1.4 * vp.camera.zoom).max(1.0),
-                apply_opacity(theme.palette_color(shape.style.color), 0.55 * shape.opacity),
+                apply_opacity(theme.palette_color(shape.style.color), 0.55 * opacity),
             );
             paint_rounded_stroke(painter, &screen_poly, border, true);
 
@@ -551,7 +572,7 @@ fn paint_shape(
                     ((*h - pad * 2.0) * vp.camera.zoom).max(20.0),
                     (shape.style.size.font_px() * vp.camera.zoom).max(8.0),
                     egui_font_family(shape.style.font),
-                    apply_opacity(theme.foreground(), shape.opacity),
+                    apply_opacity(theme.foreground(), opacity),
                     TextAlign::Middle,
                     VerticalAlign::Middle,
                 );
@@ -564,9 +585,9 @@ fn paint_shape(
             let r = CornerRadius::same(theme.radius.min(10));
             let frame_bg = apply_opacity(
                 theme.surface_bg(),
-                if theme.light { 0.35 } else { 0.45 } * shape.opacity,
+                if theme.light { 0.35 } else { 0.45 } * opacity,
             );
-            let frame_border = apply_opacity(theme.surface_border(), shape.opacity);
+            let frame_border = apply_opacity(theme.surface_border(), opacity);
             painter.rect_filled(rect, r, frame_bg);
             painter.rect_stroke(
                 rect,
@@ -581,11 +602,8 @@ fn paint_shape(
                     (13.0 * vp.camera.zoom).max(9.0),
                     EguiFontFamily::Proportional,
                 );
-                let galley = painter.layout_no_wrap(
-                    label,
-                    font,
-                    apply_opacity(theme.readable_muted(), shape.opacity),
-                );
+                let label_col = apply_opacity(theme.readable_muted(), opacity);
+                let galley = painter.layout_no_wrap(label, font, label_col);
                 let pill_rect = Rect::from_min_size(
                     Pos2::new(rect.min.x, rect.min.y - galley.size().y - 8.0),
                     Vec2::new(galley.size().x + 12.0, galley.size().y + 4.0),
@@ -593,12 +611,12 @@ fn paint_shape(
                 painter.rect_filled(
                     pill_rect,
                     CornerRadius::same(theme.radius.min(4)),
-                    theme.surface_bg(),
+                    apply_opacity(theme.surface_bg(), opacity),
                 );
                 painter.galley(
                     Pos2::new(pill_rect.min.x + 6.0, pill_rect.min.y + 2.0),
                     galley,
-                    theme.readable_muted(),
+                    label_col,
                 );
             }
         }
@@ -641,7 +659,7 @@ fn paint_shape(
                 let screen_pts: Vec<Pos2> = smooth.into_iter().map(to_screen_pt).collect();
                 if *is_closed {
                     if let Some(fill) =
-                        fill_color_for(theme, shape.style.color, shape.style.fill, shape.opacity)
+                        fill_color_for(theme, shape.style.color, shape.style.fill, opacity)
                     {
                         let center = to_screen_pt(local_b.center());
                         paint_polygon_filled(painter, &screen_pts, fill, center);
@@ -772,7 +790,7 @@ fn paint_shape(
                 painter.rect_filled(
                     pill,
                     CornerRadius::same(theme.radius.min(4)),
-                    apply_opacity(theme.background(), 0.92),
+                    apply_opacity(theme.background(), 0.92 * opacity),
                 );
                 painter.rect_stroke(
                     pill,
@@ -798,7 +816,7 @@ fn paint_shape(
                         tex.id(),
                         rect,
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        apply_opacity(Color32::WHITE, shape.opacity),
+                        apply_opacity(Color32::WHITE, opacity),
                     );
                     return;
                 }
@@ -806,12 +824,12 @@ fn paint_shape(
             painter.rect_filled(
                 rect,
                 CornerRadius::same(theme.radius.min(6)),
-                theme.surface_bg(),
+                apply_opacity(theme.surface_bg(), opacity),
             );
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(theme.radius.min(6)),
-                Stroke::new(1.0_f32, theme.muted()),
+                Stroke::new(1.0_f32, apply_opacity(theme.muted(), opacity)),
                 StrokeKind::Inside,
             );
             let label = if alt.is_empty() {
@@ -824,7 +842,7 @@ fn paint_shape(
                 egui::Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(13.0),
-                theme.readable_muted(),
+                apply_opacity(theme.readable_muted(), opacity),
             );
         }
         ShapeKind::Group => {}

@@ -1237,9 +1237,12 @@ impl OmadrawApp {
                         }) => Some(Aabb::from_points(&[*start_world, *current_world]).unwrap()),
                         _ => None,
                     };
-                    let eraser_trail: Vec<[f32; 2]> = match &self.interaction {
-                        Some(DragInteraction::Erase { trail, .. }) => trail.clone(),
-                        _ => Vec::new(),
+                    let empty_erasing = HashSet::new();
+                    let (eraser_trail, erasing_ids): (Vec<[f32; 2]>, &HashSet<String>) = match &self
+                        .interaction
+                    {
+                        Some(DragInteraction::Erase { trail, hit_ids }) => (trail.clone(), hit_ids),
+                        _ => (Vec::new(), &empty_erasing),
                     };
                     let opts = RenderOptions {
                         show_grid: self.show_grid,
@@ -1247,7 +1250,12 @@ impl OmadrawApp {
                         show_selection: true,
                         show_comments: true,
                         selected_ids: &self.selected_ids,
-                        hovered_shape_id: self.hovered_shape_id.as_deref(),
+                        erasing_ids,
+                        hovered_shape_id: if self.tool == Tool::Eraser {
+                            None
+                        } else {
+                            self.hovered_shape_id.as_deref()
+                        },
                         binding_target_id: self.binding_target_id.as_deref(),
                         editing_shape_id: self.editing_shape_id.as_deref(),
                         marquee,
@@ -1826,9 +1834,18 @@ impl OmadrawApp {
                 });
             }
             Tool::Eraser => {
+                let tol = 14.0 / vp.camera.zoom.max(0.2);
+                let mut hit_ids = HashSet::new();
+                if let Some(page) = self.doc.active_page() {
+                    if let Some(hit) = hit_test_page(page, world, tol) {
+                        if !hit.is_locked {
+                            hit_ids.insert(hit.id.clone());
+                        }
+                    }
+                }
                 self.interaction = Some(DragInteraction::Erase {
                     trail: vec![world],
-                    hit_ids: HashSet::new(),
+                    hit_ids,
                 });
             }
             Tool::Arrow => {
@@ -2186,14 +2203,25 @@ impl OmadrawApp {
                 }
             }
             DragInteraction::Erase { trail, hit_ids } => {
+                let prev = trail.last().copied().unwrap_or(world);
                 trail.push(world);
                 if trail.len() > 24 {
                     trail.remove(0);
                 }
                 if let Some(page) = self.doc.active_page() {
-                    if let Some(hit) = hit_test_page(page, world, tol) {
-                        if !hit.is_locked {
-                            hit_ids.insert(hit.id.clone());
+                    let dist = (world[0] - prev[0]).hypot(world[1] - prev[1]);
+                    let step = (tol * 0.5).max(4.0);
+                    let steps = (dist / step).ceil().max(1.0) as usize;
+                    for i in 0..=steps {
+                        let t = i as f32 / steps as f32;
+                        let sample = [
+                            prev[0] + (world[0] - prev[0]) * t,
+                            prev[1] + (world[1] - prev[1]) * t,
+                        ];
+                        if let Some(hit) = hit_test_page(page, sample, tol) {
+                            if !hit.is_locked {
+                                hit_ids.insert(hit.id.clone());
+                            }
                         }
                     }
                 }
