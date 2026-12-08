@@ -153,7 +153,7 @@ pub fn egui_font_family(font: FontFamily) -> EguiFontFamily {
     }
 }
 
-fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
+pub fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
     let a = ((c.a() as f32) * opacity.clamp(0.0, 1.0)).round() as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
@@ -172,7 +172,7 @@ fn fill_color_for(
     }
 }
 
-fn label_color_on_fill(theme: &ThemeSnapshot, color: PaletteColor, fill: FillStyle) -> Color32 {
+pub fn label_color_on_fill(theme: &ThemeSnapshot, color: PaletteColor, fill: FillStyle) -> Color32 {
     if fill == FillStyle::Solid {
         let base = theme.palette_color(color);
         let lum = crate::omarchy::theme::relative_luminance([base.r(), base.g(), base.b()]);
@@ -269,7 +269,10 @@ pub fn paint_canvas(
     // 5. Hovered outline
     if opts.show_selection {
         if let Some(hid) = opts.hovered_shape_id {
-            if !opts.selected_ids.contains(hid) && !opts.erasing_ids.contains(hid) {
+            if opts.editing_shape_id != Some(hid)
+                && !opts.selected_ids.contains(hid)
+                && !opts.erasing_ids.contains(hid)
+            {
                 if let Some(hs) = page.shape(hid) {
                     let r = vp.world_aabb_to_screen(shape_world_bounds(page, hs));
                     clipped.rect_stroke(
@@ -283,9 +286,21 @@ pub fn paint_canvas(
         }
     }
 
-    // 6. Selection box + 8 resize handles + rotation handle
+    // 6. Selection box + 8 resize handles + rotation handle (suppressed for actively edited shape)
     if opts.show_selection && !opts.selected_ids.is_empty() {
-        paint_selection_overlay(&clipped, vp, page, theme, opts.selected_ids);
+        if let Some(eid) = opts.editing_shape_id {
+            let filtered: HashSet<String> = opts
+                .selected_ids
+                .iter()
+                .filter(|id| id.as_str() != eid)
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                paint_selection_overlay(&clipped, vp, page, theme, &filtered);
+            }
+        } else {
+            paint_selection_overlay(&clipped, vp, page, theme, opts.selected_ids);
+        }
     }
 
     // 7. Smart alignment guides

@@ -1463,3 +1463,146 @@ fn style_inspector_fill_dash_font_selection_and_rendering_work() {
     assert_eq!(app.current_style.color, PaletteColor::Blue);
     assert_eq!(app.current_style.font, FontFamily::Mono);
 }
+
+#[test]
+fn inline_textbox_is_compact_hides_handles_and_tracks_live_style() {
+    use omadraw::model::FontFamily;
+    use omadraw::render::headless::{rasterize_egui_output, SoftwareTextureAtlas};
+
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+        page.shapes.clear();
+    }
+    app.show_grid = false;
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut atlas = SoftwareTextureAtlas::default();
+    let mut t = 0.0;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let run_capture = |app: &mut OmadrawApp,
+                       t: &mut f64,
+                       atlas: &mut SoftwareTextureAtlas,
+                       events: Vec<egui::Event>| {
+        *t += 0.04;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*t),
+                events,
+                ..Default::default()
+            },
+            |c| app.ui_frame(c),
+        );
+        atlas.apply_delta(&out.textures_delta);
+        out
+    };
+
+    // Warm up HUD layout
+    for _ in 0..3 {
+        let _ = run_capture(&mut app, &mut t, &mut atlas, vec![]);
+    }
+    let inspector_rect = app.hud_rects.style_panel.expect("style inspector open");
+
+    // Select Text tool and click canvas center to open inline editor on an empty Text shape
+    app.tool = Tool::Text;
+    let click_canvas = egui::pos2(500.0, 360.0);
+    click_point(&ctx, &mut app, &mut t, click_canvas);
+    let out = run_capture(&mut app, &mut t, &mut atlas, vec![]);
+
+    let ed = app
+        .inline_editor
+        .as_ref()
+        .expect("inline editor must open when clicking canvas with Text tool");
+    assert!(
+        ed.screen_rect.height() < 44.0,
+        "empty single-line textbox must stay compact, got height {}",
+        ed.screen_rect.height()
+    );
+
+    // Render full UI output and verify no selection/rotation handle pixels stick out above or left
+    let bg = app.theme.snapshot().background();
+    let ed_rect = ed.screen_rect;
+    let img = rasterize_egui_output(&ctx, out, 1280, 800, &mut atlas, bg);
+    // Rotation handle used to sit ~22px above top-center; left-edge handles sat just left of ed_rect
+    let rot_y = (ed_rect.min.y - 18.0).round() as u32;
+    let mid_x = ed_rect.center().x.round() as u32;
+    for dx in -6_i32..=6 {
+        let p = img.get_pixel((mid_x as i32 + dx) as u32, rot_y);
+        assert_eq!(
+            [p[0], p[1], p[2]],
+            [bg.r(), bg.g(), bg.b()],
+            "unexpected handle pixel above inline textbox at ({}, {})",
+            mid_x as i32 + dx,
+            rot_y
+        );
+    }
+    let left_x = (ed_rect.min.x - 4.0).round() as u32;
+    let mid_y = ed_rect.center().y.round() as u32;
+    let lp = img.get_pixel(left_x, mid_y);
+    assert_eq!(
+        [lp[0], lp[1], lp[2]],
+        [bg.r(), bg.g(), bg.b()],
+        "unexpected resize handle pixel left of inline textbox"
+    );
+
+    // Clicking Font=Serif in the Style Inspector while inline-editing must keep editor open and update font live
+    let out_for_click = run_capture(&mut app, &mut t, &mut atlas, vec![]);
+    let serif_pos = find_nth_label_center(&out_for_click.shapes, "Serif", inspector_rect, 0)
+        .expect("Serif chip in inspector");
+    click_point(&ctx, &mut app, &mut t, serif_pos);
+    let _ = run_capture(&mut app, &mut t, &mut atlas, vec![]);
+
+    let ed_after = app
+        .inline_editor
+        .as_ref()
+        .expect("clicking Style Inspector must keep inline editor active");
+    let shape_id = ed_after.shape_id.clone();
+    assert_eq!(
+        app.doc
+            .active_page()
+            .unwrap()
+            .shape(&shape_id)
+            .unwrap()
+            .style
+            .font,
+        FontFamily::Serif,
+        "editing Text shape must update to Serif live"
+    );
+
+    // Type text and Escape to commit
+    let _ = run_capture(
+        &mut app,
+        &mut t,
+        &mut atlas,
+        vec![egui::Event::Text("Polished".into())],
+    );
+    let _ = run_capture(
+        &mut app,
+        &mut t,
+        &mut atlas,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.inline_editor.is_none());
+    let saved = app
+        .doc
+        .active_page()
+        .unwrap()
+        .shape(&shape_id)
+        .expect("committed text shape must persist");
+    match &saved.kind {
+        ShapeKind::Text { text, .. } => assert_eq!(text, "Polished"),
+        other => panic!("expected Text shape, got {other:?}"),
+    }
+}

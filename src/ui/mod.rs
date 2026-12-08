@@ -5,18 +5,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
-    CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Sense, TextEdit, Vec2, ViewportCommand,
+    Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Sense, TextEdit, Vec2,
+    ViewportCommand,
 };
 use image::RgbaImage;
 
 use crate::agent::server::AgentServerHandle;
 use crate::agent::{SharedBoard, SharedUiSnapshot};
 use crate::model::geometry::{
-    align_shapes, arrow_curve_control, compute_snap_guides, distribute_shapes, eval_quad_bezier,
-    group_shapes, hit_test_page, hit_test_shape, page_content_bounds, recompute_bound_arrows,
-    reparent_shapes, rotate_point_around, shape_local_bounds, shape_world_bounds,
-    shape_world_origin, shapes_in_marquee, ungroup_shapes, Aabb, AlignOp, Axis, SnapGuide,
-    ZOrderOp,
+    align_shapes, arrow_curve_control, arrow_polyline_local, compute_snap_guides,
+    distribute_shapes, eval_quad_bezier, group_shapes, hit_test_page, hit_test_shape,
+    page_content_bounds, recompute_bound_arrows, reparent_shapes, rotate_point_around,
+    shape_local_bounds, shape_world_bounds, shape_world_origin, shapes_in_marquee, ungroup_shapes,
+    Aabb, AlignOp, Axis, SnapGuide, ZOrderOp,
 };
 use crate::model::{
     new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, DashStyle,
@@ -29,7 +30,10 @@ use crate::omarchy::{
 };
 use crate::render::headless::{render_canvas_png, render_egui_ui_png};
 use crate::render::svg::export_svg;
-use crate::render::{paint_canvas, RenderOptions, TextureCache, ViewportTransform};
+use crate::render::{
+    apply_opacity, egui_font_family, label_color_on_fill, paint_canvas, RenderOptions,
+    TextureCache, ViewportTransform,
+};
 use crate::storage::{add_image_asset, load_document, save_document};
 
 pub mod panels;
@@ -1166,17 +1170,7 @@ impl OmadrawApp {
         }
         let text = shape_text_value(shape);
         let bounds = shape_world_bounds(page, shape);
-        let mut screen_rect = vp.world_aabb_to_screen(bounds);
-        if screen_rect.width() < 120.0 {
-            screen_rect = Rect::from_center_size(
-                screen_rect.center(),
-                Vec2::new(140.0, screen_rect.height().max(36.0)),
-            );
-        }
-        if screen_rect.height() < 34.0 {
-            screen_rect =
-                Rect::from_center_size(screen_rect.center(), Vec2::new(screen_rect.width(), 36.0));
-        }
+        let screen_rect = vp.world_aabb_to_screen(bounds);
         self.editing_shape_id = Some(shape_id.to_string());
         self.inline_editor = Some(InlineEditor {
             shape_id: shape_id.to_string(),
@@ -1280,6 +1274,7 @@ impl OmadrawApp {
         handle_keyboard_shortcuts(self, ctx, text_focused);
 
         let rtl = self.translator.is_rtl();
+        let prev_style_panel_rect = self.hud_rects.style_panel;
         self.hud_rects = panels::HudRects::default();
         let layout = panels::HudLayout::compute(
             ctx.screen_rect(),
@@ -1380,7 +1375,7 @@ impl OmadrawApp {
                 }
 
                 // Inline canvas text editor overlay
-                self.show_inline_editor(ctx, &snap);
+                self.show_inline_editor(ctx, &snap, canvas_vp, prev_style_panel_rect);
             });
 
         // Floating HUD chrome & comment composer / thread popovers
@@ -1412,41 +1407,315 @@ impl OmadrawApp {
         self.push_shared_board();
     }
 
-    fn show_inline_editor(&mut self, ctx: &egui::Context, snap: &ThemeSnapshot) {
+    fn show_inline_editor(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &ThemeSnapshot,
+        vp: Option<ViewportTransform>,
+        prev_style_panel_rect: Option<Rect>,
+    ) {
         let Some(mut ed) = self.inline_editor.take() else {
             return;
         };
+        let shape_opt = self
+            .doc
+            .active_page()
+            .and_then(|page| {
+                page.shape(&ed.shape_id)
+                    .map(|s| (page, s.clone(), shape_world_origin(page, s)))
+            })
+            .map(|(page, s, origin)| {
+                let lb = shape_local_bounds(page, &s);
+                (s, origin, lb)
+            });
+
+        let zoom = vp.map_or(1.0, |v| v.camera.zoom);
+        let (font_id, text_color, halign, desired_w, editor_pos, frame, min_size) =
+            if let (Some(vp), Some((shape, origin, _lb))) = (vp, shape_opt.as_ref()) {
+                let accent_border = egui::Stroke::new(1.0_f32, apply_opacity(snap.accent(), 0.72));
+                let radius = egui::CornerRadius::same(snap.radius.min(5));
+                match &shape.kind {
+                    ShapeKind::Text {
+                        w,
+                        auto_size,
+                        align,
+                        ..
+                    } => {
+                        let font_px = (shape.style.size.font_px() * zoom).clamp(10.0, 96.0);
+                        let font_id = FontId::new(font_px, egui_font_family(shape.style.font));
+                        let text_color = snap.palette_color(shape.style.color);
+                        let egui_align = match align {
+                            TextAlign::Start => egui::Align::LEFT,
+                            TextAlign::Middle => egui::Align::Center,
+                            TextAlign::End => egui::Align::RIGHT,
+                        };
+                        let desired_w = if *auto_size {
+                            let sample = if ed.text.is_empty() {
+                                " "
+                            } else {
+                                ed.text.as_str()
+                            };
+                            let galley_w = ctx.fonts(|f| {
+                                f.layout_no_wrap(sample.to_string(), font_id.clone(), text_color)
+                                    .size()
+                                    .x
+                            });
+                            (galley_w + 24.0).clamp((font_px * 3.5).max(90.0), 560.0)
+                        } else {
+                            (*w * zoom).max(48.0)
+                        };
+                        let bg = snap.background();
+                        let subtle_wash =
+                            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 64);
+                        let frame = egui::Frame::NONE
+                            .fill(subtle_wash)
+                            .stroke(accent_border)
+                            .corner_radius(radius)
+                            .inner_margin(egui::Margin::symmetric(6, 3));
+                        let pos = vp.world_to_screen(*origin) - Vec2::new(6.0, 3.0);
+                        (
+                            font_id,
+                            text_color,
+                            egui_align,
+                            desired_w,
+                            pos,
+                            frame,
+                            Vec2::ZERO,
+                        )
+                    }
+                    ShapeKind::Geo {
+                        w,
+                        h,
+                        align,
+                        vertical_align,
+                        ..
+                    } => {
+                        let pad = 12.0;
+                        let font_px = (shape.style.size.font_px() * zoom).clamp(10.0, 96.0);
+                        let font_id = FontId::new(font_px, egui_font_family(shape.style.font));
+                        let text_color =
+                            label_color_on_fill(snap, shape.style.color, shape.style.fill);
+                        let egui_align = match align {
+                            TextAlign::Start => egui::Align::LEFT,
+                            TextAlign::Middle => egui::Align::Center,
+                            TextAlign::End => egui::Align::RIGHT,
+                        };
+                        let inner_w = ((*w - pad * 2.0) * zoom).max(36.0);
+                        let inner_h = ((*h - pad * 2.0) * zoom).max(20.0);
+                        let content_h = {
+                            let mut job = egui::text::LayoutJob::simple(
+                                if ed.text.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    ed.text.clone()
+                                },
+                                font_id.clone(),
+                                text_color,
+                                inner_w,
+                            );
+                            job.halign = egui_align;
+                            ctx.fonts(|f| f.layout_job(job).size().y)
+                        };
+                        let top_left = vp.world_to_screen([origin[0] + pad, origin[1] + pad]);
+                        let y_off = match vertical_align {
+                            VerticalAlign::Start => 0.0,
+                            VerticalAlign::Middle => ((inner_h - content_h) * 0.5).max(0.0),
+                            VerticalAlign::End => (inner_h - content_h).max(0.0),
+                        };
+                        let frame = egui::Frame::NONE
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .inner_margin(egui::Margin::ZERO);
+                        (
+                            font_id,
+                            text_color,
+                            egui_align,
+                            inner_w,
+                            Pos2::new(top_left.x, top_left.y + y_off),
+                            frame,
+                            Vec2::new(inner_w, 0.0),
+                        )
+                    }
+                    ShapeKind::Note { w, h, .. } => {
+                        let pad = 14.0;
+                        let font_px = (shape.style.size.font_px() * zoom).clamp(10.0, 96.0);
+                        let font_id = FontId::new(font_px, egui_font_family(shape.style.font));
+                        let text_color = snap.foreground();
+                        let inner_w = ((*w - pad * 2.0) * zoom).max(40.0);
+                        let inner_h = ((*h - pad * 2.0) * zoom).max(24.0);
+                        let content_h = {
+                            let mut job = egui::text::LayoutJob::simple(
+                                if ed.text.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    ed.text.clone()
+                                },
+                                font_id.clone(),
+                                text_color,
+                                inner_w,
+                            );
+                            job.halign = egui::Align::Center;
+                            ctx.fonts(|f| f.layout_job(job).size().y)
+                        };
+                        let top_left = vp.world_to_screen([origin[0] + pad, origin[1] + pad]);
+                        let y_off = ((inner_h - content_h) * 0.5).max(0.0);
+                        let frame = egui::Frame::NONE
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .inner_margin(egui::Margin::ZERO);
+                        (
+                            font_id,
+                            text_color,
+                            egui::Align::Center,
+                            inner_w,
+                            Pos2::new(top_left.x, top_left.y + y_off),
+                            frame,
+                            Vec2::new(inner_w, 0.0),
+                        )
+                    }
+                    ShapeKind::Frame { .. } => {
+                        let font_px = (13.0 * zoom).clamp(10.0, 48.0);
+                        let font_id = FontId::new(font_px, egui::FontFamily::Proportional);
+                        let text_color = snap.readable_muted();
+                        let top = vp.world_to_screen(*origin);
+                        let pill_pos = Pos2::new(top.x, top.y - font_px - 12.0);
+                        let frame = egui::Frame::NONE
+                            .fill(apply_opacity(snap.surface_bg(), 0.94))
+                            .stroke(accent_border)
+                            .corner_radius(egui::CornerRadius::same(snap.radius.min(4)))
+                            .inner_margin(egui::Margin::symmetric(6, 3));
+                        (
+                            font_id,
+                            text_color,
+                            egui::Align::LEFT,
+                            160.0,
+                            pill_pos,
+                            frame,
+                            Vec2::ZERO,
+                        )
+                    }
+                    ShapeKind::Arrow {
+                        start,
+                        end,
+                        bend,
+                        routing,
+                        ..
+                    } => {
+                        let font_px = (13.0 * zoom).clamp(10.0, 48.0);
+                        let font_id = FontId::new(font_px, egui_font_family(shape.style.font));
+                        let text_color = snap.palette_color(shape.style.color);
+                        let poly = arrow_polyline_local(*start, *end, *bend, *routing);
+                        let mid_local = match *routing {
+                            ArrowRouting::Curved if bend.abs() >= 0.5 => {
+                                let ctrl = arrow_curve_control(*start, *end, *bend);
+                                eval_quad_bezier(*start, ctrl, *end, 0.5)
+                            }
+                            ArrowRouting::Elbow if poly.len() >= 3 => [
+                                (poly[1][0] + poly[2][0]) * 0.5,
+                                (poly[1][1] + poly[2][1]) * 0.5,
+                            ],
+                            _ => [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5],
+                        };
+                        let mid = vp
+                            .world_to_screen([origin[0] + mid_local[0], origin[1] + mid_local[1]]);
+                        let w = 130.0;
+                        let pos = Pos2::new(mid.x - w * 0.5, mid.y - (font_px + 8.0) * 0.5);
+                        let frame = egui::Frame::NONE
+                            .fill(apply_opacity(snap.surface_bg(), 0.92))
+                            .stroke(accent_border)
+                            .corner_radius(egui::CornerRadius::same(snap.radius.min(4)))
+                            .inner_margin(egui::Margin::symmetric(6, 3));
+                        (
+                            font_id,
+                            text_color,
+                            egui::Align::Center,
+                            w,
+                            pos,
+                            frame,
+                            Vec2::ZERO,
+                        )
+                    }
+                    _ => {
+                        let frame = egui::Frame::NONE
+                            .fill(apply_opacity(snap.surface_bg(), 0.92))
+                            .stroke(accent_border)
+                            .corner_radius(radius)
+                            .inner_margin(egui::Margin::symmetric(6, 3));
+                        (
+                            FontId::proportional(15.0),
+                            snap.foreground(),
+                            egui::Align::LEFT,
+                            ed.screen_rect.width().max(100.0),
+                            ed.screen_rect.min,
+                            frame,
+                            Vec2::ZERO,
+                        )
+                    }
+                }
+            } else {
+                let frame = egui::Frame::NONE
+                    .fill(apply_opacity(snap.surface_bg(), 0.92))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        apply_opacity(snap.accent(), 0.72),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(snap.radius.min(5)))
+                    .inner_margin(egui::Margin::symmetric(6, 3));
+                (
+                    FontId::proportional(15.0),
+                    snap.foreground(),
+                    egui::Align::LEFT,
+                    ed.screen_rect.width().max(100.0),
+                    ed.screen_rect.min,
+                    frame,
+                    Vec2::ZERO,
+                )
+            };
+
         let mut commit = false;
         let area_id = Id::new("omadraw_inline_text_editor");
-        egui::Area::new(area_id)
-            .fixed_pos(ed.screen_rect.min)
+        let area_resp = egui::Area::new(area_id)
+            .fixed_pos(editor_pos)
             .fade_in(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let frame = egui::Frame::NONE
-                    .fill(snap.surface_bg())
-                    .stroke(egui::Stroke::new(1.5_f32, snap.accent()))
-                    .corner_radius(egui::CornerRadius::same(snap.radius.min(6)))
-                    .inner_margin(egui::Margin::same(6));
                 frame.show(ui, |ui| {
-                    ui.set_min_size(ed.screen_rect.size());
+                    if min_size != Vec2::ZERO {
+                        ui.set_min_size(min_size);
+                    }
                     let resp = ui.add(
                         TextEdit::multiline(&mut ed.text)
-                            .desired_width(ed.screen_rect.width().max(110.0))
-                            .font(FontId::proportional(15.0))
+                            .desired_rows(1)
+                            .desired_width(desired_w)
+                            .font(font_id)
+                            .text_color(text_color)
+                            .horizontal_align(halign)
+                            .background_color(Color32::TRANSPARENT)
                             .frame(false),
                     );
                     if ed.focus_requested {
                         resp.request_focus();
                         ed.focus_requested = false;
                     } else if resp.lost_focus() {
-                        commit = true;
+                        let ptr = ctx
+                            .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+                        let interacting_style = ptr
+                            .is_some_and(|p| prev_style_panel_rect.is_some_and(|r| r.contains(p)));
+                        if interacting_style {
+                            ed.focus_requested = true;
+                        } else {
+                            commit = true;
+                        }
                     }
-                    if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+                    if ctx.input(|i| {
+                        i.key_pressed(egui::Key::Escape)
+                            || (i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                    }) {
                         commit = true;
                     }
                 });
             });
+        ed.screen_rect = area_resp.response.rect;
         self.inline_editor = Some(ed);
         if commit {
             self.commit_inline_edit();
