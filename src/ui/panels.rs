@@ -1,6 +1,6 @@
 use egui::{
     Align2, Button, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, RichText, Sense,
-    SidePanel, Stroke, StrokeKind, TextEdit, Vec2, ViewportCommand,
+    SidePanel, Stroke, StrokeKind, TextEdit, Vec2,
 };
 
 use crate::model::geometry::{AlignOp, Axis, ZOrderOp};
@@ -110,6 +110,8 @@ pub struct HudRects {
     pub tool_dock: Option<Rect>,
     pub zoom_pill: Option<Rect>,
     pub comments_panel: Option<Rect>,
+    pub main_menu: Option<Rect>,
+    pub quit_confirm_buttons: Option<[Rect; 3]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,8 +350,8 @@ pub(crate) fn execute_main_menu_action(
     action: MainMenuAction,
 ) {
     match action {
-        MainMenuAction::New => app.new_document(),
-        MainMenuAction::Open => app.trigger_open(ctx),
+        MainMenuAction::New => app.request_new(),
+        MainMenuAction::Open => app.request_open(ctx),
         MainMenuAction::Save => app.trigger_save(ctx),
         MainMenuAction::SaveAs => app.trigger_save_as(ctx),
         MainMenuAction::InsertImage => app.trigger_insert_image(ctx),
@@ -368,8 +370,9 @@ fn menu_item(
     label: String,
     shortcut: &str,
     selected: bool,
+    width: f32,
+    rtl: bool,
 ) -> egui::Response {
-    let width = ui.available_width().max(185.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let cr = chip_radius(snap);
     let highlighted = selected || resp.hovered();
@@ -386,25 +389,64 @@ fn menu_item(
     }
 
     let fg = snap.foreground();
+    let show_shortcut = !shortcut.is_empty() && width >= 175.0;
+    let sc_galley = if show_shortcut {
+        let sc_col = snap.readable_muted();
+        Some((
+            ui.painter()
+                .layout_no_wrap(shortcut.to_string(), FontId::proportional(11.0), sc_col),
+            sc_col,
+        ))
+    } else {
+        None
+    };
+
+    let sc_reserved = sc_galley
+        .as_ref()
+        .map(|(g, _)| g.size().x + 12.0)
+        .unwrap_or(0.0);
     let label_galley = ui
         .painter()
         .layout_no_wrap(label, FontId::proportional(13.0), fg);
-    let label_pos = Pos2::new(
-        rect.min.x + 8.0,
-        rect.center().y - label_galley.size().y * 0.5,
-    );
-    ui.painter().galley(label_pos, label_galley, fg);
+    let label_clip = if rtl {
+        Rect::from_min_max(
+            Pos2::new(rect.min.x + 8.0 + sc_reserved, rect.min.y),
+            Pos2::new((rect.max.x - 8.0).max(rect.min.x + 8.0), rect.max.y),
+        )
+    } else {
+        Rect::from_min_max(
+            Pos2::new(rect.min.x + 8.0, rect.min.y),
+            Pos2::new(
+                (rect.max.x - 8.0 - sc_reserved).max(rect.min.x + 8.0),
+                rect.max.y,
+            ),
+        )
+    };
+    let label_pos = if rtl {
+        Pos2::new(
+            rect.max.x - 8.0 - label_galley.size().x,
+            rect.center().y - label_galley.size().y * 0.5,
+        )
+    } else {
+        Pos2::new(
+            rect.min.x + 8.0,
+            rect.center().y - label_galley.size().y * 0.5,
+        )
+    };
+    ui.painter()
+        .with_clip_rect(label_clip)
+        .galley(label_pos, label_galley, fg);
 
-    if !shortcut.is_empty() {
-        let sc_col = snap.readable_muted();
-        let sc_galley =
-            ui.painter()
-                .layout_no_wrap(shortcut.to_string(), FontId::proportional(11.0), sc_col);
-        let sc_pos = Pos2::new(
-            rect.max.x - 8.0 - sc_galley.size().x,
-            rect.center().y - sc_galley.size().y * 0.5,
-        );
-        ui.painter().galley(sc_pos, sc_galley, sc_col);
+    if let Some((sc_g, sc_col)) = sc_galley {
+        let sc_pos = if rtl {
+            Pos2::new(rect.min.x + 8.0, rect.center().y - sc_g.size().y * 0.5)
+        } else {
+            Pos2::new(
+                rect.max.x - 8.0 - sc_g.size().x,
+                rect.center().y - sc_g.size().y * 0.5,
+            )
+        };
+        ui.painter().galley(sc_pos, sc_g, sc_col);
     }
 
     resp
@@ -558,42 +600,80 @@ pub fn show_top_bar(
         } else {
             Vec2::new(14.0, 56.0)
         };
-        egui::Area::new(Id::new("omadraw_main_menu"))
+        let label_font = FontId::proportional(13.0);
+        let sc_font = FontId::proportional(11.0);
+        let max_row_w = ctx.fonts(|fonts| {
+            MAIN_MENU_ITEMS
+                .iter()
+                .map(|item| {
+                    let label_w = fonts
+                        .layout_no_wrap(app.t(item.label_key), label_font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    let sc_w = if item.shortcut.is_empty() {
+                        0.0
+                    } else {
+                        fonts
+                            .layout_no_wrap(
+                                item.shortcut.to_string(),
+                                sc_font.clone(),
+                                Color32::WHITE,
+                            )
+                            .size()
+                            .x
+                    };
+                    8.0 + label_w + if sc_w > 0.0 { 16.0 + sc_w } else { 0.0 } + 8.0
+                })
+                .fold(0.0_f32, f32::max)
+        });
+        let natural_w = max_row_w.clamp(196.0, 256.0);
+        let max_outer_w = (layout.avail_w - 28.0).max(168.0);
+        let menu_inner_w = natural_w.min((max_outer_w - 20.0).max(148.0));
+        let max_menu_h = (layout.screen.height() - 80.0).max(120.0);
+
+        let menu_resp = egui::Area::new(Id::new("omadraw_main_menu"))
             .anchor(anchor, menu_offset)
             .fade_in(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
-                    ui.set_min_width(210.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let mut activated: Option<MainMenuAction> = None;
-                        let sel_idx = app.menu_index.min(MAIN_MENU_ITEMS.len() - 1);
-                        for (idx, item) in MAIN_MENU_ITEMS.iter().enumerate() {
-                            if item.separator_before {
-                                ui.separator();
-                            }
-                            let resp = menu_item(
-                                ui,
-                                snap,
-                                app.t(item.label_key),
-                                item.shortcut,
-                                idx == sel_idx,
-                            );
-                            if resp.hovered() {
-                                app.menu_index = idx;
-                            }
-                            if resp.clicked() {
-                                activated = Some(item.action);
-                            }
-                        }
-                        if let Some(action) = activated {
-                            app.show_menu = false;
-                            execute_main_menu_action(app, ctx, action);
-                        }
-                    });
+                    ui.set_width(menu_inner_w);
+                    egui::ScrollArea::vertical()
+                        .max_height(max_menu_h)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let mut activated: Option<MainMenuAction> = None;
+                                let sel_idx = app.menu_index.min(MAIN_MENU_ITEMS.len() - 1);
+                                for (idx, item) in MAIN_MENU_ITEMS.iter().enumerate() {
+                                    if item.separator_before {
+                                        ui.separator();
+                                    }
+                                    let resp = menu_item(
+                                        ui,
+                                        snap,
+                                        app.t(item.label_key),
+                                        item.shortcut,
+                                        idx == sel_idx,
+                                        menu_inner_w,
+                                        rtl,
+                                    );
+                                    if resp.hovered() {
+                                        app.menu_index = idx;
+                                    }
+                                    if resp.clicked() {
+                                        activated = Some(item.action);
+                                    }
+                                }
+                                if let Some(action) = activated {
+                                    app.show_menu = false;
+                                    execute_main_menu_action(app, ctx, action);
+                                }
+                            });
+                        });
                 });
             });
+        app.hud_rects.main_menu = Some(menu_resp.response.rect);
     }
 
     if app.show_page_menu {
@@ -607,13 +687,15 @@ pub fn show_top_bar(
         } else {
             Vec2::new(page_x, 56.0)
         };
+        let page_max_inner_w = (layout.avail_w - page_x - 14.0 - 20.0).clamp(140.0, 260.0);
         egui::Area::new(Id::new("omadraw_page_menu"))
             .anchor(anchor, page_offset)
             .fade_in(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(snap).show(ui, |ui| {
-                    ui.set_min_width(190.0);
+                    ui.set_max_width(page_max_inner_w);
+                    ui.set_min_width(180.0_f32.min(page_max_inner_w));
                     let pages: Vec<(String, String)> = app
                         .doc
                         .pages
@@ -2240,129 +2322,427 @@ pub fn show_shortcuts_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &Th
         });
 }
 
+pub(crate) struct ParsedMnemonic {
+    pub plain: String,
+    pub mnemonic_char: Option<char>,
+    pub underline_byte_index: Option<usize>,
+}
+
+/// Parses a Qt-style `&Save` / `&&` mnemonic label into plain text, access key, and underline byte offset.
+pub(crate) fn parse_mnemonic(raw: &str) -> ParsedMnemonic {
+    let mut plain = String::with_capacity(raw.len());
+    let mut mnemonic_char = None;
+    let mut underline_byte_index = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if let Some(next) = chars.next() {
+                if next == '&' {
+                    plain.push('&');
+                } else {
+                    if mnemonic_char.is_none() && !next.is_whitespace() {
+                        mnemonic_char = next.to_uppercase().next();
+                        underline_byte_index = Some(plain.len());
+                    }
+                    plain.push(next);
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    ParsedMnemonic {
+        plain,
+        mnemonic_char,
+        underline_byte_index,
+    }
+}
+
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        ((x as f32) + ((y as f32) - (x as f32)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+fn shade_color32(c: Color32, factor: f32) -> Color32 {
+    if factor >= 1.0 {
+        lerp_color32(c, Color32::WHITE, (factor - 1.0).clamp(0.0, 1.0))
+    } else {
+        lerp_color32(Color32::BLACK, c, factor.clamp(0.0, 1.0))
+    }
+}
+
+fn build_square_dialog_label_galley(
+    ui: &egui::Ui,
+    app: &OmadrawApp,
+    parsed: &ParsedMnemonic,
+    color: Color32,
+    rtl: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let font = FontId::monospace(12.5);
+    if rtl {
+        return ui
+            .painter()
+            .layout_no_wrap(app.display_str(&parsed.plain), font, color);
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let base_fmt = egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    if let Some(byte_idx) = parsed.underline_byte_index {
+        if let Some(ch) = parsed.plain[byte_idx..].chars().next() {
+            let end_idx = byte_idx + ch.len_utf8();
+            if byte_idx > 0 {
+                job.append(&parsed.plain[..byte_idx], 0.0, base_fmt.clone());
+            }
+            let mut underlined = base_fmt.clone();
+            underlined.underline = Stroke::new(1.0_f32, color);
+            job.append(&parsed.plain[byte_idx..end_idx], 0.0, underlined);
+            if end_idx < parsed.plain.len() {
+                job.append(&parsed.plain[end_idx..], 0.0, base_fmt);
+            }
+            return ui.fonts(|f| f.layout_job(job));
+        }
+    }
+    ui.painter()
+        .layout_no_wrap(parsed.plain.clone(), font, color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn square_dialog_button(
+    ui: &mut egui::Ui,
+    snap: &ThemeSnapshot,
+    dialog_bg: Color32,
+    galley: std::sync::Arc<egui::Galley>,
+    size: Vec2,
+    primary: bool,
+    focused: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let cr = CornerRadius::same(snap.radius.min(4));
+    let pressed = resp.is_pointer_button_down_on();
+    let hovered = resp.hovered();
+
+    let fill = if primary {
+        let base = snap.accent();
+        if pressed {
+            shade_color32(base, 0.85)
+        } else if hovered {
+            shade_color32(base, 1.10)
+        } else {
+            base
+        }
+    } else if pressed {
+        lerp_color32(
+            dialog_bg,
+            snap.foreground(),
+            if snap.light { 0.14 } else { 0.12 },
+        )
+    } else if hovered {
+        lerp_color32(dialog_bg, snap.foreground(), 0.08)
+    } else {
+        lerp_color32(dialog_bg, snap.foreground(), 0.04)
+    };
+
+    let (border_w, border_col) = if focused {
+        (1.25_f32, snap.foreground())
+    } else if primary {
+        (1.0_f32, shade_color32(snap.accent(), 0.88))
+    } else {
+        (
+            1.0_f32,
+            lerp_color32(
+                dialog_bg,
+                snap.foreground(),
+                if snap.light { 0.24 } else { 0.22 },
+            ),
+        )
+    };
+
+    ui.painter().rect_filled(rect, cr, fill);
+    ui.painter().rect_stroke(
+        rect,
+        cr,
+        Stroke::new(border_w, border_col),
+        StrokeKind::Inside,
+    );
+
+    let gsize = galley.size();
+    let text_color = if primary {
+        snap.accent_foreground()
+    } else {
+        snap.foreground()
+    };
+    let pos = Pos2::new(
+        rect.center().x - gsize.x * 0.5,
+        rect.center().y - gsize.y * 0.5,
+    );
+    ui.painter().galley(pos, galley, text_color);
+    resp
+}
+
 pub fn show_quit_confirm_modal(app: &mut OmadrawApp, ctx: &egui::Context, snap: &ThemeSnapshot) {
     let screen = ctx.screen_rect();
+    let bg = snap.background();
     egui::Area::new(Id::new("omadraw_quit_backdrop"))
         .fixed_pos(screen.min)
         .fade_in(false)
         .order(Order::Foreground)
         .show(ctx, |ui| {
+            ui.allocate_rect(screen, Sense::click_and_drag());
             ui.painter().rect_filled(
                 screen,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 204),
             );
         });
 
-    let modal_w = (screen.width() - 48.0).clamp(240.0, 380.0);
+    let dialog_bg = if snap.light {
+        Color32::WHITE
+    } else {
+        snap.color("dark_background")
+            .unwrap_or_else(|| shade_color32(bg, 0.78))
+    };
+    let dialog_border = lerp_color32(
+        dialog_bg,
+        snap.foreground(),
+        if snap.light { 0.18 } else { 0.16 },
+    );
+
+    let rtl = app.translator.is_rtl();
+    let cancel_parsed = parse_mnemonic(&app.translator.tr("quit.cancel_btn"));
+    let discard_parsed = parse_mnemonic(&app.translator.tr("quit.discard_btn"));
+    let save_parsed = parse_mnemonic(&app.translator.tr("quit.save_btn"));
+
+    let mut pad_x = 16.0_f32;
+    let mut min_btn_w = 88.0_f32;
+    let btn_h = 34.0_f32;
+    let mut gap = 8.0_f32;
+
+    let measure_plain = |parsed: &ParsedMnemonic| -> f32 {
+        let txt = if rtl {
+            app.display_str(&parsed.plain)
+        } else {
+            parsed.plain.clone()
+        };
+        ctx.fonts(|f| {
+            f.layout_no_wrap(txt, FontId::monospace(12.5), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let lw_cancel = measure_plain(&cancel_parsed);
+    let lw_discard = measure_plain(&discard_parsed);
+    let lw_save = measure_plain(&save_parsed);
+
+    let natural_w_for = |lw: f32, px: f32, mw: f32| (lw + 2.0 * px).max(mw);
+    let natural_row_w = natural_w_for(lw_cancel, pad_x, min_btn_w)
+        + natural_w_for(lw_discard, pad_x, min_btn_w)
+        + natural_w_for(lw_save, pad_x, min_btn_w)
+        + 2.0 * gap;
+
+    let max_dialog_w = (screen.width() - 48.0).max(260.0);
+    let dialog_w = (natural_row_w + 40.0).max(420.0).min(max_dialog_w);
+    let inner_w = (dialog_w - 40.0).max(220.0);
+
+    if natural_row_w > inner_w {
+        min_btn_w = 0.0;
+        let tight_row = (lw_cancel + lw_discard + lw_save) + 6.0 * pad_x + 2.0 * gap;
+        if tight_row > inner_w {
+            gap = 6.0;
+            let avail_for_pad = (inner_w - (lw_cancel + lw_discard + lw_save) - 2.0 * gap).max(0.0);
+            pad_x = (avail_for_pad / 6.0).clamp(4.0, 16.0);
+        }
+    }
+
+    let mut w_cancel = natural_w_for(lw_cancel, pad_x, min_btn_w);
+    let mut w_discard = natural_w_for(lw_discard, pad_x, min_btn_w);
+    let mut w_save = natural_w_for(lw_save, pad_x, min_btn_w);
+    let total_w = w_cancel + w_discard + w_save + 2.0 * gap;
+    if total_w > inner_w {
+        let scale = ((inner_w - 2.0 * gap).max(90.0)) / (w_cancel + w_discard + w_save).max(1.0);
+        w_cancel = (w_cancel * scale).floor();
+        w_discard = (w_discard * scale).floor();
+        w_save = (w_save * scale).floor();
+    }
+    let actual_row_w = w_cancel + w_discard + w_save + 2.0 * gap;
+
+    let mut action_cancel = false;
+    let mut action_discard = false;
+    let mut action_save = false;
+    let mut btn_rects = [Rect::NOTHING; 3];
+
     egui::Area::new(Id::new("omadraw_quit_confirm"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fade_in(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
-            let r = snap.radius.min(12);
+            let r = snap.radius.min(6);
             egui::Frame::NONE
-                .fill(snap.surface_bg())
-                .stroke(Stroke::new(1.5_f32, snap.surface_border()))
+                .fill(dialog_bg)
+                .stroke(Stroke::new(1.0_f32, dialog_border))
                 .corner_radius(CornerRadius::same(r))
-                .inner_margin(egui::Margin::same(18))
+                .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
-                    ui.set_max_width(modal_w);
-                    ui.set_min_width(modal_w.min(340.0));
+                    ui.set_width(inner_w);
                     ui.label(
                         RichText::new(app.t("quit.title"))
-                            .strong()
-                            .size(16.0)
-                            .color(snap.foreground()),
-                    );
-                    ui.add_space(6.0);
-                    let name = app.display_doc_name();
-                    ui.label(
-                        RichText::new(app.t_args("quit.message", &[&name]))
-                            .size(13.0)
+                            .font(FontId::new(
+                                16.0,
+                                egui::FontFamily::Name("mono_bold".into()),
+                            ))
                             .color(snap.foreground()),
                     );
                     ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let focus_idx = app.quit_confirm_index.min(2);
-                        let save_resp = ui.add(
-                            Button::new(
-                                RichText::new(format!("{} (S)", app.t("quit.save")))
-                                    .color(snap.accent_foreground()),
-                            )
-                            .fill(snap.accent())
-                            .stroke(Stroke::new(
-                                if focus_idx == 0 { 2.0_f32 } else { 0.0_f32 },
-                                snap.foreground(),
-                            ))
-                            .corner_radius(chip_radius(snap)),
-                        );
-                        if save_resp.hovered() {
-                            app.quit_confirm_index = 0;
-                        }
-                        if save_resp.clicked() {
-                            app.pending_close_confirm = false;
-                            app.trigger_save_and_quit(ctx);
-                        }
+                    let fname = app.display_doc_filename();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(app.t_args("quit.message", &[&fname]))
+                                .font(FontId::monospace(13.0))
+                                .color(snap.foreground()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(24.0);
 
-                        let discard_resp = ui.add(
-                            Button::new(
-                                RichText::new(format!("{} (D)", app.t("quit.discard")))
-                                    .color(snap.foreground()),
-                            )
-                            .fill(if focus_idx == 1 {
-                                snap.selection()
-                            } else {
-                                snap.background()
-                            })
-                            .stroke(Stroke::new(
-                                if focus_idx == 1 { 1.5_f32 } else { 1.0_f32 },
-                                if focus_idx == 1 {
-                                    snap.accent()
-                                } else {
-                                    snap.palette_color(PaletteColor::Red)
-                                },
-                            ))
-                            .corner_radius(chip_radius(snap)),
-                        );
-                        if discard_resp.hovered() {
-                            app.quit_confirm_index = 1;
-                        }
-                        if discard_resp.clicked() {
-                            app.pending_close_confirm = false;
-                            app.allow_close_once = true;
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
+                    let cancel_galley = build_square_dialog_label_galley(
+                        ui,
+                        app,
+                        &cancel_parsed,
+                        snap.foreground(),
+                        rtl,
+                    );
+                    let discard_galley = build_square_dialog_label_galley(
+                        ui,
+                        app,
+                        &discard_parsed,
+                        snap.foreground(),
+                        rtl,
+                    );
+                    let save_galley = build_square_dialog_label_galley(
+                        ui,
+                        app,
+                        &save_parsed,
+                        snap.accent_foreground(),
+                        rtl,
+                    );
 
-                        let cancel_resp = ui.add(
-                            Button::new(
-                                RichText::new(format!("{} (Esc)", app.t("quit.cancel")))
-                                    .color(snap.foreground()),
-                            )
-                            .fill(if focus_idx == 2 {
-                                snap.selection()
-                            } else {
-                                snap.background()
-                            })
-                            .stroke(Stroke::new(
-                                if focus_idx == 2 { 1.5_f32 } else { 1.0_f32 },
-                                if focus_idx == 2 {
-                                    snap.accent()
-                                } else {
-                                    snap.surface_border()
-                                },
-                            ))
-                            .corner_radius(chip_radius(snap)),
-                        );
-                        if cancel_resp.hovered() {
-                            app.quit_confirm_index = 2;
-                        }
-                        if cancel_resp.clicked() {
-                            app.pending_close_confirm = false;
+                    let focus_idx = app.quit_confirm_index.min(2);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        if !rtl {
+                            let lead = (inner_w - actual_row_w).max(0.0);
+                            if lead > 0.0 {
+                                ui.add_space(lead);
+                            }
+                            let c_resp = square_dialog_button(
+                                ui,
+                                snap,
+                                dialog_bg,
+                                cancel_galley,
+                                Vec2::new(w_cancel, btn_h),
+                                false,
+                                focus_idx == 0,
+                            );
+                            btn_rects[0] = c_resp.rect;
+                            if c_resp.clicked() {
+                                app.quit_confirm_index = 0;
+                                action_cancel = true;
+                            }
+
+                            let d_resp = square_dialog_button(
+                                ui,
+                                snap,
+                                dialog_bg,
+                                discard_galley,
+                                Vec2::new(w_discard, btn_h),
+                                false,
+                                focus_idx == 1,
+                            );
+                            btn_rects[1] = d_resp.rect;
+                            if d_resp.clicked() {
+                                app.quit_confirm_index = 1;
+                                action_discard = true;
+                            }
+
+                            let s_resp = square_dialog_button(
+                                ui,
+                                snap,
+                                dialog_bg,
+                                save_galley,
+                                Vec2::new(w_save, btn_h),
+                                true,
+                                focus_idx == 2,
+                            );
+                            btn_rects[2] = s_resp.rect;
+                            if s_resp.clicked() {
+                                app.quit_confirm_index = 2;
+                                action_save = true;
+                            }
+                        } else {
+                            let s_resp = square_dialog_button(
+                                ui,
+                                snap,
+                                dialog_bg,
+                                save_galley,
+                                Vec2::new(w_save, btn_h),
+                                true,
+                                focus_idx == 2,
+                            );
+                            btn_rects[2] = s_resp.rect;
+                            if s_resp.clicked() {
+                                app.quit_confirm_index = 2;
+                                action_save = true;
+                            }
+
+                            let d_resp = square_dialog_button(
+                                ui,
+                                snap,
+                                dialog_bg,
+                                discard_galley,
+                                Vec2::new(w_discard, btn_h),
+                                false,
+                                focus_idx == 1,
+                            );
+                            btn_rects[1] = d_resp.rect;
+                            if d_resp.clicked() {
+                                app.quit_confirm_index = 1;
+                                action_discard = true;
+                            }
+
+                            let c_resp = square_dialog_button(
+                                ui,
+                                snap,
+                                dialog_bg,
+                                cancel_galley,
+                                Vec2::new(w_cancel, btn_h),
+                                false,
+                                focus_idx == 0,
+                            );
+                            btn_rects[0] = c_resp.rect;
+                            if c_resp.clicked() {
+                                app.quit_confirm_index = 0;
+                                action_cancel = true;
+                            }
                         }
                     });
                 });
         });
+
+    app.hud_rects.quit_confirm_buttons = Some(btn_rects);
+    if action_cancel {
+        app.cancel_unsaved_confirm();
+    } else if action_discard {
+        app.discard_unsaved_confirm(ctx);
+    } else if action_save {
+        app.save_unsaved_confirm(ctx);
+    }
 }
 
 pub fn show_toast(

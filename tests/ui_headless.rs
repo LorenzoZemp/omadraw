@@ -1006,9 +1006,16 @@ fn keyboard_controls_main_menu_page_menu_and_quit_modal() {
     assert!(!app.show_page_menu);
     assert_eq!(app.doc.active_page_id, app.doc.pages[0].id);
 
-    // 3. Unsaved Changes modal supports ArrowLeft/ArrowRight + Enter / Escape.
+    // 3. Unsaved Changes modal starts focused on Save (2), supports ArrowLeft/ArrowRight + Enter / Escape.
     app.pending_close_confirm = true;
-    app.quit_confirm_index = 0;
+    app.quit_confirm_index = 2;
+    send_key(
+        &mut app,
+        &mut t,
+        egui::Key::ArrowRight,
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.quit_confirm_index, 0);
     send_key(
         &mut app,
         &mut t,
@@ -1016,14 +1023,7 @@ fn keyboard_controls_main_menu_page_menu_and_quit_modal() {
         egui::Modifiers::NONE,
     );
     assert_eq!(app.quit_confirm_index, 1);
-    send_key(
-        &mut app,
-        &mut t,
-        egui::Key::ArrowRight,
-        egui::Modifiers::NONE,
-    );
-    assert_eq!(app.quit_confirm_index, 2);
-    send_key(&mut app, &mut t, egui::Key::Enter, egui::Modifiers::NONE);
+    send_key(&mut app, &mut t, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(!app.pending_close_confirm);
 }
 
@@ -1605,4 +1605,258 @@ fn inline_textbox_is_compact_hides_handles_and_tracks_live_style() {
         ShapeKind::Text { text, .. } => assert_eq!(text, "Polished"),
         other => panic!("expected Text shape, got {other:?}"),
     }
+}
+
+#[test]
+fn main_menu_width_is_compact_and_adapts_to_screen_width() {
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+
+    let measure_menu = |w: f32, h: f32, show_comments: bool, lang: &str| -> egui::Rect {
+        let (_d, mut app) = make_app(dark_toml, lang);
+        app.show_comments = show_comments;
+        app.show_menu = true;
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        for frame in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.04),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.ui_frame(c));
+        }
+        let rect = app
+            .hud_rects
+            .main_menu
+            .expect("main menu rect must be recorded when open");
+        assert!(
+            screen.expand(1.0).contains_rect(rect),
+            "menu {rect:?} must stay within screen {screen:?}"
+        );
+        rect
+    };
+
+    let r_1440 = measure_menu(1440.0, 900.0, false, "en");
+    let r_1280 = measure_menu(1280.0, 800.0, false, "en");
+    let r_640 = measure_menu(640.0, 540.0, false, "en");
+    let r_420 = measure_menu(420.0, 420.0, false, "en");
+    let r_320 = measure_menu(320.0, 480.0, false, "en");
+    let r_220 = measure_menu(220.0, 480.0, false, "en");
+    let r_640_comments = measure_menu(640.0, 540.0, true, "en");
+    let r_da_1280 = measure_menu(1280.0, 800.0, false, "da");
+    let r_da_220 = measure_menu(220.0, 480.0, false, "da");
+    let r_ar_640 = measure_menu(640.0, 540.0, false, "ar");
+
+    assert!(
+        r_1280.width() <= 290.0,
+        "desktop menu width must stay compact, got {}",
+        r_1280.width()
+    );
+    assert!(
+        (r_1440.width() - r_1280.width()).abs() < 1.0,
+        "menu width should not balloon on wider screens ({} vs {})",
+        r_1440.width(),
+        r_1280.width()
+    );
+    assert!(
+        r_320.width() <= 320.0 - 24.0,
+        "menu must stay within 320px screen margins, got {}",
+        r_320.width()
+    );
+    assert!(
+        r_220.width() < r_1280.width() && r_220.width() <= 200.0,
+        "menu must adapt narrower on small screens (220px -> {}, 1280px -> {})",
+        r_220.width(),
+        r_1280.width()
+    );
+    assert!(
+        r_da_220.width() < r_da_1280.width(),
+        "Danish menu must adapt narrower on small screens (220px -> {}, 1280px -> {})",
+        r_da_220.width(),
+        r_da_1280.width()
+    );
+    assert!(
+        r_640_comments.width() <= 640.0 - 200.0 - 24.0,
+        "menu must respect open comments drawer width, got {}",
+        r_640_comments.width()
+    );
+    assert!(r_640.width() <= 290.0);
+    assert!(r_420.width() <= 290.0);
+    assert!(r_da_1280.width() <= 290.0);
+    assert!(r_ar_640.width() <= 290.0);
+}
+
+#[test]
+fn unsaved_changes_dialog_omawrite_style_and_behavior() {
+    use omadraw::omarchy::FilePicker;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    struct FakePicker {
+        save_target: Mutex<Option<PathBuf>>,
+    }
+    impl FilePicker for FakePicker {
+        fn open_document(&self) -> Option<PathBuf> {
+            None
+        }
+        fn save_document(&self, _default_name: &str) -> Option<PathBuf> {
+            self.save_target.lock().unwrap().clone()
+        }
+        fn open_image(&self) -> Option<PathBuf> {
+            None
+        }
+        fn save_export(&self, _default_name: &str, _ext: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let dark_toml = "background = \"#222222\"\ndark_background = \"#191919\"\nforeground = \"#c2c2b0\"\naccent = \"#78824b\"\n";
+    let dir = tempdir().unwrap();
+    let theme_dir = dir.path().join("current");
+    std::fs::create_dir_all(theme_dir.join("theme")).unwrap();
+    std::fs::write(theme_dir.join("theme/colors.toml"), dark_toml).unwrap();
+    let lang_file = dir.path().join("language");
+    std::fs::write(&lang_file, "en\n").unwrap();
+
+    let picker = Arc::new(FakePicker {
+        save_target: Mutex::new(None),
+    });
+
+    let mut app = OmadrawApp::new(
+        None,
+        Some(OmarchyTheme::new(Some(theme_dir), None, None, None)),
+        Some(Translator::new(Some(lang_file.clone()), None)),
+        Some(picker.clone()),
+    );
+    app.history.record(&app.doc);
+    app.doc.name = "Sketch".into();
+    assert!(app.history.is_dirty(&app.doc));
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    let send_key = |app: &mut OmadrawApp, t: &mut f64, key: egui::Key, mods: egui::Modifiers| {
+        step_ui(
+            &ctx,
+            app,
+            t,
+            mods,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+        );
+    };
+
+    // 1. Opening via request_quit / request_new / request_open focuses Save (idx = 2).
+    app.request_quit(&ctx);
+    assert!(app.pending_close_confirm);
+    assert_eq!(app.quit_confirm_index, 2);
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+
+    let btns = app
+        .hud_rects
+        .quit_confirm_buttons
+        .expect("quit confirm button rects recorded");
+    for (name, r) in [("Cancel", btns[0]), ("Discard", btns[1]), ("Save", btns[2])] {
+        assert!(
+            r.width() >= 88.0 && r.height() >= 34.0,
+            "{name} button should be at least 88x34, got {r:?}"
+        );
+    }
+    assert!(btns[0].max.x < btns[1].min.x);
+    assert!(btns[1].max.x < btns[2].min.x);
+    // Right-aligned in centered 420px+ dialog on 1280px screen -> Save sits past center x=640.
+    assert!(btns[2].max.x > 640.0);
+
+    // 2. Arrow / Tab navigation cycles 2 -> 0 -> 1 -> 2 and 2 -> 1 -> 0 -> 2.
+    send_key(&mut app, &mut t, egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(app.quit_confirm_index, 0);
+    send_key(&mut app, &mut t, egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(app.quit_confirm_index, 1);
+    send_key(&mut app, &mut t, egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(app.quit_confirm_index, 2);
+    send_key(
+        &mut app,
+        &mut t,
+        egui::Key::ArrowLeft,
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.quit_confirm_index, 1);
+    send_key(&mut app, &mut t, egui::Key::Tab, egui::Modifiers::SHIFT);
+    assert_eq!(app.quit_confirm_index, 0);
+
+    // 3. Alt+S while dialog is open triggers Save (NOT Style Inspector toggle), and cancelled portal leaves doc intact.
+    let style_before = app.style_panel_override;
+    send_key(&mut app, &mut t, egui::Key::S, egui::Modifiers::ALT);
+    assert_eq!(app.style_panel_override, style_before);
+    assert!(!app.pending_close_confirm);
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    }
+    assert!(!app.allow_close_once, "cancelled save must not close app");
+    assert!(app.history.is_dirty(&app.doc));
+
+    // 4. request_new -> Save on existing file_path persists changes and starts new document.
+    let save_path = dir.path().join("saved_board.omadraw");
+    app.file_path = Some(save_path.clone());
+    app.doc.active_page_mut().unwrap().shapes.push(Shape::new(
+        "saved_node",
+        10.0,
+        20.0,
+        ShapeKind::Geo {
+            geo: GeoKind::Rectangle,
+            w: 80.0,
+            h: 40.0,
+            text: "Persisted".into(),
+            align: TextAlign::Middle,
+            vertical_align: VerticalAlign::Middle,
+        },
+    ));
+    app.request_new();
+    assert!(app.pending_close_confirm);
+    send_key(&mut app, &mut t, egui::Key::S, egui::Modifiers::NONE);
+    assert!(save_path.exists());
+    assert!(app.file_path.is_none());
+    assert!(!app.history.is_dirty(&app.doc));
+
+    // 5. request_open -> Cancel (C / Escape) keeps doc unchanged; Discard (D) executes pending close.
+    app.history.record(&app.doc);
+    app.doc.name = "KeepMe".into();
+    app.request_open(&ctx);
+    assert!(app.pending_close_confirm);
+    send_key(&mut app, &mut t, egui::Key::C, egui::Modifiers::ALT);
+    assert!(!app.pending_close_confirm);
+    assert_eq!(app.doc.name, "KeepMe");
+
+    app.request_quit(&ctx);
+    assert!(app.pending_close_confirm);
+    send_key(&mut app, &mut t, egui::Key::D, egui::Modifiers::NONE);
+    assert!(!app.pending_close_confirm);
+    assert!(app.allow_close_once);
+
+    // 6. Danish mnemonics (&Annuller, &Kassér, &Gem): G triggers Save, K triggers Discard, A triggers Cancel.
+    app.allow_close_once = false;
+    std::fs::write(&lang_file, "da\n").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && app.translator.language() != "da" {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(app.translator.language(), "da");
+
+    app.request_quit(&ctx);
+    assert!(app.pending_close_confirm);
+    send_key(&mut app, &mut t, egui::Key::A, egui::Modifiers::NONE);
+    assert!(!app.pending_close_confirm);
+    assert!(!app.allow_close_once);
+
+    app.request_quit(&ctx);
+    send_key(&mut app, &mut t, egui::Key::K, egui::Modifiers::ALT);
+    assert!(!app.pending_close_confirm);
+    assert!(app.allow_close_once);
 }

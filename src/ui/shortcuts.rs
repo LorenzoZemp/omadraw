@@ -1,10 +1,10 @@
-use egui::{Key, ViewportCommand};
+use egui::Key;
 
 use crate::model::geometry::{reorder_z, ZOrderOp};
 use crate::model::{new_id, GeoKind, Page};
 
-use super::panels::{execute_main_menu_action, GEO_PICKER_KINDS, MAIN_MENU_ITEMS};
-use super::OmadrawApp;
+use super::panels::{execute_main_menu_action, parse_mnemonic, GEO_PICKER_KINDS, MAIN_MENU_ITEMS};
+use super::{OmadrawApp, PendingUnsavedAction};
 
 /// Active interactive canvas tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,7 +368,55 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
         && !app.show_shortcuts
         && space_down;
 
-    // 1. Global menu/palette toggles (Alt+M, Alt+P, F10, Ctrl+K)
+    // 1. Unsaved changes modal captures keyboard exclusively (including Alt+S / F10 / Alt+M).
+    if app.pending_close_confirm {
+        if escape {
+            app.cancel_unsaved_confirm();
+            return;
+        }
+        let cancel_m = parse_mnemonic(&app.translator.tr("quit.cancel_btn")).mnemonic_char;
+        let discard_m = parse_mnemonic(&app.translator.tr("quit.discard_btn")).mnemonic_char;
+        let save_m = parse_mnemonic(&app.translator.tr("quit.save_btn")).mnemonic_char;
+
+        if mnemonic_pressed(ctx, cancel_m, 'C') {
+            app.cancel_unsaved_confirm();
+            return;
+        }
+        if mnemonic_pressed(ctx, discard_m, 'D') {
+            app.discard_unsaved_confirm(ctx);
+            return;
+        }
+        if mnemonic_pressed(ctx, save_m, 'S') {
+            app.save_unsaved_confirm(ctx);
+            return;
+        }
+
+        let rtl = app.translator.is_rtl();
+        let visual_prev = arrow_left || (!cmd && !alt && h_pressed);
+        let visual_next = arrow_right || (!cmd && !alt && l_pressed);
+        let step_prev = (tab && shift) || if rtl { visual_next } else { visual_prev };
+        let step_next = (tab && !shift) || if rtl { visual_prev } else { visual_next };
+
+        if step_prev {
+            app.quit_confirm_index = (app.quit_confirm_index + 2) % 3;
+            return;
+        }
+        if step_next {
+            app.quit_confirm_index = (app.quit_confirm_index + 1) % 3;
+            return;
+        }
+        if enter || space_pressed {
+            match app.quit_confirm_index.min(2) {
+                0 => app.cancel_unsaved_confirm(),
+                1 => app.discard_unsaved_confirm(ctx),
+                _ => app.save_unsaved_confirm(ctx),
+            }
+            return;
+        }
+        return;
+    }
+
+    // 2. Global menu/palette toggles (Alt+M, Alt+P, F10, Ctrl+K)
     if (!text_focused && f10) || (alt && !cmd && m_pressed) || (cmd && !alt && k_pressed) {
         toggle_main_menu(app);
         return;
@@ -386,51 +434,6 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
             app.translator.is_rtl(),
         );
         app.style_panel_override = Some(!layout.style_expanded);
-        return;
-    }
-
-    // 2. Unsaved changes modal captures keyboard exclusively.
-    if app.pending_close_confirm {
-        if escape || (!cmd && !alt && c_pressed) {
-            app.pending_close_confirm = false;
-            return;
-        }
-        if arrow_left || (!cmd && !alt && h_pressed) || (tab && shift) {
-            app.quit_confirm_index = (app.quit_confirm_index + 2) % 3;
-            return;
-        }
-        if arrow_right || (!cmd && !alt && l_pressed) || (tab && !shift) {
-            app.quit_confirm_index = (app.quit_confirm_index + 1) % 3;
-            return;
-        }
-        if !cmd && !alt && s_pressed {
-            app.pending_close_confirm = false;
-            app.trigger_save_and_quit(ctx);
-            return;
-        }
-        if !cmd && !alt && d_pressed {
-            app.pending_close_confirm = false;
-            app.allow_close_once = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
-        }
-        if enter || space_pressed {
-            match app.quit_confirm_index.min(2) {
-                0 => {
-                    app.pending_close_confirm = false;
-                    app.trigger_save_and_quit(ctx);
-                }
-                1 => {
-                    app.pending_close_confirm = false;
-                    app.allow_close_once = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-                _ => {
-                    app.pending_close_confirm = false;
-                }
-            }
-            return;
-        }
         return;
     }
 
@@ -632,11 +635,11 @@ pub fn handle_keyboard_shortcuts(app: &mut OmadrawApp, ctx: &egui::Context, text
             return;
         }
         if o_pressed {
-            app.trigger_open(ctx);
+            app.request_open(ctx);
             return;
         }
         if n_pressed {
-            app.new_document();
+            app.request_new();
             return;
         }
         if i_pressed {
@@ -849,7 +852,7 @@ pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
         "?" | "f1" | "question" => app.show_shortcuts = !app.show_shortcuts,
         "escape" | "esc" => {
             if app.pending_close_confirm {
-                app.pending_close_confirm = false;
+                app.cancel_unsaved_confirm();
             } else if app.show_menu {
                 app.show_menu = false;
             } else if app.show_page_menu {
@@ -874,9 +877,10 @@ pub fn inject_look_key(app: &mut OmadrawApp, token: &str) {
         }
         "q" => {
             if app.history.is_dirty(&app.doc) {
-                app.pending_close_confirm = true;
+                app.open_unsaved_confirm(PendingUnsavedAction::Close);
             }
         }
+        "unsaved" => app.open_unsaved_confirm(PendingUnsavedAction::Close),
         "shift+1" => app.zoom_to_fit(),
         "shift+0" => app.zoom_reset(),
         "+" | "=" => app.zoom_by(1.2),
@@ -919,6 +923,67 @@ fn toggle_page_menu(app: &mut OmadrawApp) {
             .position(|p| p.id == app.doc.active_page_id)
             .unwrap_or(0);
     }
+}
+
+fn ascii_letter_to_key(ch: char) -> Option<Key> {
+    match ch.to_ascii_uppercase() {
+        'A' => Some(Key::A),
+        'B' => Some(Key::B),
+        'C' => Some(Key::C),
+        'D' => Some(Key::D),
+        'E' => Some(Key::E),
+        'F' => Some(Key::F),
+        'G' => Some(Key::G),
+        'H' => Some(Key::H),
+        'I' => Some(Key::I),
+        'J' => Some(Key::J),
+        'K' => Some(Key::K),
+        'L' => Some(Key::L),
+        'M' => Some(Key::M),
+        'N' => Some(Key::N),
+        'O' => Some(Key::O),
+        'P' => Some(Key::P),
+        'Q' => Some(Key::Q),
+        'R' => Some(Key::R),
+        'S' => Some(Key::S),
+        'T' => Some(Key::T),
+        'U' => Some(Key::U),
+        'V' => Some(Key::V),
+        'W' => Some(Key::W),
+        'X' => Some(Key::X),
+        'Y' => Some(Key::Y),
+        'Z' => Some(Key::Z),
+        _ => None,
+    }
+}
+
+fn mnemonic_pressed(ctx: &egui::Context, mnemonic: Option<char>, fallback: char) -> bool {
+    let target = match mnemonic {
+        Some(ch) if ch.is_ascii_alphabetic() => ch,
+        _ => fallback,
+    };
+    let key_match = ascii_letter_to_key(target).is_some_and(|k| {
+        ctx.input(|i| !i.modifiers.command && !i.modifiers.ctrl && i.key_pressed(k))
+    });
+    if key_match {
+        return true;
+    }
+    if let Some(m) = mnemonic {
+        if !m.is_ascii_alphabetic() {
+            return ctx.input(|i| {
+                !i.modifiers.command
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.events.iter().any(|ev| match ev {
+                        egui::Event::Text(txt) => txt
+                            .chars()
+                            .any(|c| c == m || c.to_uppercase().eq(m.to_uppercase())),
+                        _ => false,
+                    })
+            });
+        }
+    }
+    false
 }
 
 impl OmadrawApp {

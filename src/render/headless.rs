@@ -99,12 +99,27 @@ pub fn install_fonts(ctx: &egui::Context) {
         (
             "liberation_mono",
             &[
+                "/usr/share/fonts/TTF/IBMPlexMono-Regular.ttf",
+                "/usr/share/fonts/ibm-plex/IBMPlexMono-Regular.ttf",
                 "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
                 "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
                 "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
                 "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ],
+        ),
+        (
+            "mono_bold",
+            &[
+                "/usr/share/fonts/TTF/IBMPlexMono-Bold.ttf",
+                "/usr/share/fonts/ibm-plex/IBMPlexMono-Bold.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+                "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
             ],
         ),
         (
@@ -198,12 +213,23 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    let mut mono_bold_family = defs
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    if has("mono_bold") {
+        mono_bold_family.insert(0, "mono_bold".to_string());
+    }
+
     defs.families
         .insert(FontFamily::Name("draw".into()), draw_family);
     defs.families
         .insert(FontFamily::Name("serif".into()), serif_family);
     defs.families
         .insert(FontFamily::Name("icons".into()), icons_family);
+    defs.families
+        .insert(FontFamily::Name("mono_bold".into()), mono_bold_family);
 
     ctx.set_fonts(defs);
 }

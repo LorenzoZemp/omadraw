@@ -139,11 +139,19 @@ pub enum DragInteraction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingUnsavedAction {
+    Close,
+    NewDocument,
+    OpenDialog,
+    OpenPath(PathBuf),
+}
+
 pub enum PortalResult {
     OpenDoc(Option<PathBuf>),
     SaveDoc {
         path: Option<PathBuf>,
-        quit_after: bool,
+        after: Option<PendingUnsavedAction>,
     },
     OpenImage(Option<PathBuf>),
     ExportPng(Option<PathBuf>),
@@ -211,6 +219,7 @@ pub struct OmadrawApp {
     pub hud_rects: panels::HudRects,
 
     pub pending_close_confirm: bool,
+    pub pending_unsaved_action: Option<PendingUnsavedAction>,
     pub allow_close_once: bool,
     pub space_panning: bool,
     pub last_pointer_world: [f32; 2],
@@ -301,11 +310,12 @@ impl OmadrawApp {
             page_rename_focus: false,
             menu_index: 0,
             page_menu_index: 0,
-            quit_confirm_index: 0,
+            quit_confirm_index: 2,
             geo_picker_index: 0,
             style_panel_override: None,
             hud_rects: panels::HudRects::default(),
             pending_close_confirm: false,
+            pending_unsaved_action: None,
             allow_close_once: false,
             space_panning: false,
             last_pointer_world: [0.0, 0.0],
@@ -481,6 +491,21 @@ impl OmadrawApp {
         } else {
             self.doc.name.clone()
         }
+    }
+
+    /// Returns the raw (un-shaped) document filename for dialog prompts like `Save changes to %1 first?`.
+    pub fn display_doc_filename(&self) -> String {
+        if let Some(p) = &self.file_path {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                return name.to_string();
+            }
+        }
+        let base = if self.doc.name == "Untitled" || self.doc.name.trim().is_empty() {
+            self.translator.tr("doc.untitled")
+        } else {
+            self.doc.name.clone()
+        };
+        format!("{base}.omadraw")
     }
 
     pub fn undo(&mut self) {
@@ -927,17 +952,78 @@ impl OmadrawApp {
     pub fn trigger_save_as(&mut self, ctx: &egui::Context) {
         self.spawn_portal(ctx, false, |picker, name| PortalResult::SaveDoc {
             path: picker.save_document(&name),
-            quit_after: false,
+            after: None,
         });
     }
 
     pub fn trigger_save_and_quit(&mut self, ctx: &egui::Context) {
+        self.pending_unsaved_action = Some(PendingUnsavedAction::Close);
+        self.save_unsaved_confirm(ctx);
+    }
+
+    pub fn open_unsaved_confirm(&mut self, action: PendingUnsavedAction) {
+        self.show_menu = false;
+        self.show_page_menu = false;
+        self.show_geo_picker = false;
+        self.show_shortcuts = false;
+        self.pending_comment = None;
+        self.open_comment_popover = None;
+        self.page_rename_buf = None;
+        self.page_rename_focus = false;
+        self.pending_close_confirm = true;
+        self.pending_unsaved_action = Some(action);
+        // Focus Save by default, matching Omawrite's UnsavedChangesDialog.
+        self.quit_confirm_index = 2;
+    }
+
+    pub fn cancel_unsaved_confirm(&mut self) {
+        self.pending_close_confirm = false;
+        self.pending_unsaved_action = None;
+    }
+
+    pub fn complete_pending_unsaved_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: PendingUnsavedAction,
+    ) {
+        match action {
+            PendingUnsavedAction::Close => {
+                self.allow_close_once = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            PendingUnsavedAction::NewDocument => self.new_document(),
+            PendingUnsavedAction::OpenDialog => self.trigger_open(ctx),
+            PendingUnsavedAction::OpenPath(path) => self.load_document_from_path(path),
+        }
+    }
+
+    pub fn discard_unsaved_confirm(&mut self, ctx: &egui::Context) {
+        let action = self
+            .pending_unsaved_action
+            .take()
+            .unwrap_or(PendingUnsavedAction::Close);
+        self.pending_close_confirm = false;
+        self.complete_pending_unsaved_action(ctx, action);
+    }
+
+    pub fn save_unsaved_confirm(&mut self, ctx: &egui::Context) {
+        let action = self
+            .pending_unsaved_action
+            .take()
+            .unwrap_or(PendingUnsavedAction::Close);
+        self.pending_close_confirm = false;
         if let Some(path) = self.file_path.clone() {
             match save_document(&path, &self.doc) {
                 Ok(()) => {
                     self.history.mark_saved(&self.doc);
-                    self.allow_close_once = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let msg = self.t_args("toast.saved", &[&name]);
+                    self.set_toast(msg, false);
+                    self.complete_pending_unsaved_action(ctx, action);
                 }
                 Err(e) => {
                     let msg = self.t_args("toast.error", &[&e]);
@@ -945,10 +1031,55 @@ impl OmadrawApp {
                 }
             }
         } else {
-            self.spawn_portal(ctx, false, |picker, name| PortalResult::SaveDoc {
+            self.spawn_portal(ctx, false, move |picker, name| PortalResult::SaveDoc {
                 path: picker.save_document(&name),
-                quit_after: true,
+                after: Some(action),
             });
+        }
+    }
+
+    pub fn request_new(&mut self) {
+        self.commit_inline_edit();
+        if self.history.is_dirty(&self.doc) {
+            self.open_unsaved_confirm(PendingUnsavedAction::NewDocument);
+        } else {
+            self.new_document();
+        }
+    }
+
+    pub fn request_open(&mut self, ctx: &egui::Context) {
+        self.commit_inline_edit();
+        if self.history.is_dirty(&self.doc) {
+            self.open_unsaved_confirm(PendingUnsavedAction::OpenDialog);
+        } else {
+            self.trigger_open(ctx);
+        }
+    }
+
+    pub fn request_open_path(&mut self, _ctx: &egui::Context, path: PathBuf) {
+        self.commit_inline_edit();
+        if self.history.is_dirty(&self.doc) {
+            self.open_unsaved_confirm(PendingUnsavedAction::OpenPath(path));
+        } else {
+            self.load_document_from_path(path);
+        }
+    }
+
+    fn load_document_from_path(&mut self, path: PathBuf) {
+        match load_document(&path) {
+            Ok(d) => {
+                self.doc = d;
+                self.history = History::new(&self.doc);
+                self.file_path = Some(path);
+                self.selected_ids.clear();
+                self.selected_comment_id = None;
+                self.textures.clear();
+                self.zoom_to_fit();
+            }
+            Err(e) => {
+                let msg = self.t_args("toast.error", &[&e]);
+                self.set_toast(msg, true);
+            }
         }
     }
 
@@ -996,23 +1127,10 @@ impl OmadrawApp {
     fn poll_portal(&mut self, ctx: &egui::Context) {
         while let Ok(res) = self.portal_rx.try_recv() {
             match res {
-                PortalResult::OpenDoc(Some(path)) => match load_document(&path) {
-                    Ok(d) => {
-                        self.doc = d;
-                        self.history = History::new(&self.doc);
-                        self.file_path = Some(path);
-                        self.selected_ids.clear();
-                        self.textures.clear();
-                        self.zoom_to_fit();
-                    }
-                    Err(e) => {
-                        let msg = self.t_args("toast.error", &[&e]);
-                        self.set_toast(msg, true);
-                    }
-                },
+                PortalResult::OpenDoc(Some(path)) => self.load_document_from_path(path),
                 PortalResult::SaveDoc {
                     path: Some(path),
-                    quit_after,
+                    after,
                 } => match save_document(&path, &self.doc) {
                     Ok(()) => {
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1027,9 +1145,8 @@ impl OmadrawApp {
                             .to_string();
                         let msg = self.t_args("toast.saved", &[&name]);
                         self.set_toast(msg, false);
-                        if quit_after {
-                            self.allow_close_once = true;
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        if let Some(action) = after {
+                            self.complete_pending_unsaved_action(ctx, action);
                         }
                     }
                     Err(e) => {
@@ -1106,8 +1223,9 @@ impl OmadrawApp {
     }
 
     pub fn request_quit(&mut self, ctx: &egui::Context) {
+        self.commit_inline_edit();
         if self.history.is_dirty(&self.doc) {
-            self.pending_close_confirm = true;
+            self.open_unsaved_confirm(PendingUnsavedAction::Close);
         } else {
             self.allow_close_once = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1219,12 +1337,14 @@ impl OmadrawApp {
         self.sync_style_from_selection();
 
         // Handle native window close intercept for unsaved changes.
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close_once
-            && self.history.is_dirty(&self.doc)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.pending_close_confirm = true;
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_once {
+            self.commit_inline_edit();
+            if self.history.is_dirty(&self.doc) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if !self.pending_close_confirm {
+                    self.open_unsaved_confirm(PendingUnsavedAction::Close);
+                }
+            }
         }
 
         // Expire toast if elapsed; otherwise schedule a single repaint when it expires.
@@ -1249,14 +1369,7 @@ impl OmadrawApp {
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     if matches!(ext.as_str(), "omadraw" | "tldr" | "tldraw") {
-                        if let Ok(d) = load_document(&path) {
-                            self.doc = d;
-                            self.history = History::new(&self.doc);
-                            self.file_path = Some(path);
-                            self.selected_ids.clear();
-                            self.textures.clear();
-                            self.zoom_to_fit();
-                        }
+                        self.request_open_path(ctx, path);
                     } else if let Ok(bytes) = std::fs::read(&path) {
                         let _ = self.insert_image_bytes(bytes, at);
                     }
