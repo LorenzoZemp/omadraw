@@ -147,7 +147,7 @@ impl<'a> Default for RenderOptions<'a> {
 pub fn egui_font_family(font: FontFamily) -> EguiFontFamily {
     match font {
         FontFamily::Draw => EguiFontFamily::Name("draw".into()),
-        FontFamily::Sans => EguiFontFamily::Proportional,
+        FontFamily::Sans => EguiFontFamily::Name("sans".into()),
         FontFamily::Serif => EguiFontFamily::Name("serif".into()),
         FontFamily::Mono => EguiFontFamily::Monospace,
     }

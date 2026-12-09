@@ -26,9 +26,9 @@ use crate::model::{
 };
 use crate::omarchy::{
     read_clipboard_image, read_clipboard_text, write_clipboard_image, FilePicker, OmarchyTheme,
-    PortalFilePicker, ThemeSnapshot, Translator,
+    PortalFilePicker, SystemFont, SystemFontSnapshot, ThemeSnapshot, Translator,
 };
-use crate::render::headless::{render_canvas_png, render_egui_ui_png};
+use crate::render::headless::{install_fonts_with_system, render_canvas_png, render_egui_ui_png};
 use crate::render::svg::export_svg;
 use crate::render::{
     apply_opacity, egui_font_family, label_color_on_fill, paint_canvas, RenderOptions,
@@ -183,6 +183,7 @@ pub struct OmadrawApp {
     pub history: History,
     pub file_path: Option<PathBuf>,
     pub theme: OmarchyTheme,
+    pub system_font: SystemFont,
     pub translator: Translator,
     pub textures: TextureCache,
     pub file_picker: Arc<dyn FilePicker>,
@@ -252,6 +253,7 @@ impl OmadrawApp {
         file_picker: Option<Arc<dyn FilePicker>>,
     ) -> Self {
         let theme = theme.unwrap_or_else(|| OmarchyTheme::new(None, None, None, None));
+        let system_font = SystemFont::new(None, None, None);
         let translator = translator.unwrap_or_else(|| Translator::new(None, None));
         let file_picker = file_picker.unwrap_or_else(|| Arc::new(PortalFilePicker));
 
@@ -282,6 +284,7 @@ impl OmadrawApp {
             history,
             file_path,
             theme,
+            system_font,
             translator,
             textures: TextureCache::default(),
             file_picker,
@@ -348,6 +351,23 @@ impl OmadrawApp {
             app.set_toast(err, true);
         }
         app
+    }
+
+    /// Replaces the live `SystemFont` watcher (e.g., to attach a GUI repaint callback or fake font).
+    pub fn with_system_font(mut self, system_font: SystemFont) -> Self {
+        self.system_font = system_font;
+        self
+    }
+
+    /// Reinstalls egui fonts onto `ctx` whenever the resolved `SystemFontSnapshot` changes.
+    pub fn apply_system_font(&self, ctx: &egui::Context) {
+        let font_snap = self.system_font.snapshot();
+        let applied_id = Id::new("omadraw_applied_system_font");
+        let already_applied = ctx.data(|d| d.get_temp::<SystemFontSnapshot>(applied_id));
+        if already_applied.as_ref() != Some(&font_snap) {
+            install_fonts_with_system(ctx, &font_snap);
+            ctx.data_mut(|d| d.insert_temp(applied_id, font_snap));
+        }
     }
 
     pub fn attach_shared_board(
@@ -1379,6 +1399,7 @@ impl OmadrawApp {
 
         let snap = self.theme.snapshot();
         self.apply_egui_theme(ctx, &snap);
+        self.apply_system_font(ctx);
 
         let text_focused = self.inline_editor.is_some()
             || self.pending_comment.is_some()

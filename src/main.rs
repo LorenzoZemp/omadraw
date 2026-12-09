@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use omadraw::agent::cli::{try_run_cli, CliDispatch};
 use omadraw::agent::server::AgentServerHandle;
 use omadraw::agent::SharedBoard;
-use omadraw::omarchy::{OmarchyTheme, Translator};
-use omadraw::render::headless::install_fonts;
+use omadraw::omarchy::{OmarchyTheme, SystemFont, Translator};
 use omadraw::ui::{render_window_png, OmadrawApp};
 
 fn install_crash_logger() {
@@ -98,7 +97,6 @@ fn main() {
         "omadraw",
         options,
         Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx);
             let ctx1 = cc.egui_ctx.clone();
             let theme = Arc::new(OmarchyTheme::new(
                 None,
@@ -108,6 +106,12 @@ fn main() {
             ));
             let ctx2 = cc.egui_ctx.clone();
             let translator = Translator::new(None, Some(Arc::new(move || ctx2.request_repaint())));
+            let ctx_font = cc.egui_ctx.clone();
+            let system_font = SystemFont::new(
+                None,
+                None,
+                Some(Arc::new(move || ctx_font.request_repaint())),
+            );
 
             let mut app = OmadrawApp::new(
                 initial_file,
@@ -122,7 +126,9 @@ fn main() {
                 )),
                 Some(translator),
                 None,
-            );
+            )
+            .with_system_font(system_font);
+            app.apply_system_font(&cc.egui_ctx);
 
             let board = Arc::new(Mutex::new(SharedBoard::new(
                 app.doc.clone(),

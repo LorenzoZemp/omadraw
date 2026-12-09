@@ -1860,3 +1860,142 @@ fn unsaved_changes_dialog_omawrite_style_and_behavior() {
     assert!(!app.pending_close_confirm);
     assert!(app.allow_close_once);
 }
+
+#[test]
+fn ui_font_follows_system_font_and_updates_live() {
+    use omadraw::model::FontFamily;
+    use omadraw::omarchy::SystemFontSnapshot;
+    use std::path::PathBuf;
+
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    app.show_grid = false;
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+        page.shapes.clear();
+        let mut s = Shape::new(
+            "sans_box",
+            -90.0,
+            -40.0,
+            ShapeKind::Geo {
+                geo: GeoKind::Rectangle,
+                w: 180.0,
+                h: 80.0,
+                text: "Canvas Sans".into(),
+                align: TextAlign::Middle,
+                vertical_align: VerticalAlign::Middle,
+            },
+        );
+        s.style.font = FontFamily::Sans;
+        page.shapes.push(s);
+    }
+
+    let crop_bytes = |img: &image::RgbaImage, x0: u32, y0: u32, w: u32, h: u32| -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in y0..(y0 + h) {
+            for x in x0..(x0 + w) {
+                out.extend_from_slice(&img.get_pixel(x, y).0);
+            }
+        }
+        out
+    };
+
+    app.system_font
+        .set_snapshot_for_test(SystemFontSnapshot::default());
+    let img_default = render_window_png(&mut app, 960, 640, &[]);
+    let top_default = crop_bytes(&img_default, 0, 0, 260, 64);
+    let canvas_default = crop_bytes(&img_default, 390, 280, 180, 80);
+
+    let hand_font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("share/l-handwriting.ttf");
+    let custom_snap = SystemFontSnapshot {
+        family: Some("L Handwriting".into()),
+        regular_path: Some(hand_font_path),
+        bold_path: None,
+    };
+    app.system_font.set_snapshot_for_test(custom_snap.clone());
+    let img_custom = render_window_png(&mut app, 960, 640, &[]);
+    let top_custom = crop_bytes(&img_custom, 0, 0, 260, 64);
+    let canvas_custom = crop_bytes(&img_custom, 390, 280, 180, 80);
+
+    assert_ne!(
+        top_default, top_custom,
+        "UI chrome pixels must reflect the active system font"
+    );
+    let max_canvas_delta = canvas_default
+        .iter()
+        .zip(canvas_custom.iter())
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_canvas_delta <= 32,
+        "Canvas FontFamily::Sans must stay independent of system UI font; max channel delta={max_canvas_delta}"
+    );
+
+    // Verify live switch on an already-initialized egui::Context updates its applied font snapshot
+    // and changes Proportional layout metrics while keeping FontFamily::Name("sans") identical.
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    app.system_font
+        .set_snapshot_for_test(SystemFontSnapshot::default());
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    let applied_id = egui::Id::new("omadraw_applied_system_font");
+    assert_eq!(
+        ctx.data(|d| d.get_temp::<SystemFontSnapshot>(applied_id)),
+        Some(SystemFontSnapshot::default())
+    );
+    let ui_size_before = ctx.fonts(|f| {
+        f.layout_no_wrap(
+            "Menu Untitled".into(),
+            egui::FontId::proportional(15.0),
+            egui::Color32::WHITE,
+        )
+        .size()
+    });
+    let sans_size_before = ctx.fonts(|f| {
+        f.layout_no_wrap(
+            "Canvas Sans".into(),
+            egui::FontId::new(16.0, egui::FontFamily::Name("sans".into())),
+            egui::Color32::WHITE,
+        )
+        .size()
+    });
+
+    app.system_font.set_snapshot_for_test(custom_snap.clone());
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    assert_eq!(
+        ctx.data(|d| d.get_temp::<SystemFontSnapshot>(applied_id)),
+        Some(custom_snap)
+    );
+    // Step one more frame so egui finishes swapping FontDefinitions inside ctx.fonts().
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    let ui_size_after = ctx.fonts(|f| {
+        f.layout_no_wrap(
+            "Menu Untitled".into(),
+            egui::FontId::proportional(15.0),
+            egui::Color32::WHITE,
+        )
+        .size()
+    });
+    let sans_size_after = ctx.fonts(|f| {
+        f.layout_no_wrap(
+            "Canvas Sans".into(),
+            egui::FontId::new(16.0, egui::FontFamily::Name("sans".into())),
+            egui::Color32::WHITE,
+        )
+        .size()
+    });
+    assert_ne!(
+        ui_size_before, ui_size_after,
+        "Default UI font metrics must update when system font changes"
+    );
+    assert_eq!(
+        sans_size_before, sans_size_after,
+        "Canvas FontFamily::Sans metrics must remain invariant"
+    );
+}

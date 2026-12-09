@@ -10,7 +10,7 @@ use image::RgbaImage;
 
 use crate::model::geometry::{page_content_bounds, Aabb};
 use crate::model::{Camera, Document};
-use crate::omarchy::ThemeSnapshot;
+use crate::omarchy::{resolve_system_font, SystemFontSnapshot, ThemeSnapshot};
 
 use super::{paint_canvas, RenderOptions, TextureCache};
 
@@ -42,9 +42,14 @@ fn user_hand_font_candidates() -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Installs the bundled Hand font (with user override support) and system Noto / Liberation / Nerd
-/// fonts (including Arabic fallback) alongside egui defaults.
+/// Installs the bundled Hand font (with user override support), system Noto / Liberation / Nerd
+/// fonts, and the user's active system UI font resolved via Fontconfig.
 pub fn install_fonts(ctx: &egui::Context) {
+    install_fonts_with_system(ctx, &resolve_system_font(None, None));
+}
+
+/// Installs fonts into `ctx` using an explicit `SystemFontSnapshot` for the UI default family.
+pub fn install_fonts_with_system(ctx: &egui::Context, system_font: &SystemFontSnapshot) {
     let mut defs = FontDefinitions::default();
     let mut loaded = Vec::new();
 
@@ -148,7 +153,54 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    if let Some(path) = &system_font.regular_path {
+        if let Ok(bytes) = std::fs::read(path) {
+            defs.font_data.insert(
+                "system_ui".to_string(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            loaded.push("system_ui");
+        }
+    }
+    if let Some(path) = &system_font.bold_path {
+        if let Ok(bytes) = std::fs::read(path) {
+            defs.font_data.insert(
+                "system_ui_bold".to_string(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            loaded.push("system_ui_bold");
+        }
+    }
+
     let has = |n: &str| loaded.contains(&n);
+
+    // Canvas `FontFamily::Sans` keeps its dedicated `sans` family unaffected by the system UI font.
+    let mut sans_family = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if has("noto_sans") {
+        sans_family.insert(0, "noto_sans".to_string());
+    }
+    if has("noto_arabic") && !sans_family.iter().any(|f| f == "noto_arabic") {
+        sans_family.push("noto_arabic".to_string());
+    }
+    if has("nerd_font") {
+        HAS_NERD_FONT.store(true, Ordering::Relaxed);
+        if !sans_family.iter().any(|f| f == "nerd_font") {
+            sans_family.push("nerd_font".to_string());
+        }
+    }
+
+    let mut draw_family = sans_family.clone();
+    if has("draw_hand") {
+        draw_family.insert(0, "draw_hand".to_string());
+    }
+    let mut serif_family = sans_family.clone();
+    if has("noto_serif") {
+        serif_family.insert(0, "noto_serif".to_string());
+    }
 
     if has("noto_sans") {
         defs.families
@@ -156,28 +208,23 @@ pub fn install_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "noto_sans".to_string());
     }
+    if has("system_ui") {
+        defs.families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system_ui".to_string());
+    }
     if has("liberation_mono") {
         defs.families
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, "liberation_mono".to_string());
     }
-
-    let mut draw_family = defs
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    if has("draw_hand") {
-        draw_family.insert(0, "draw_hand".to_string());
-    }
-    let mut serif_family = defs
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    if has("noto_serif") {
-        serif_family.insert(0, "noto_serif".to_string());
+    if has("system_ui") {
+        defs.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "system_ui".to_string());
     }
 
     if has("noto_arabic") {
@@ -188,21 +235,10 @@ pub fn install_fonts(ctx: &egui::Context) {
                 }
             }
         }
-        for fam in [&mut draw_family, &mut serif_family] {
-            if !fam.iter().any(|f| f == "noto_arabic") {
-                fam.push("noto_arabic".to_string());
-            }
-        }
     }
 
-    let mut icons_family = defs
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-
+    let mut icons_family = sans_family.clone();
     if has("nerd_font") {
-        HAS_NERD_FONT.store(true, Ordering::Relaxed);
         icons_family.insert(0, "nerd_font".to_string());
         for key in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(fam) = defs.families.get_mut(&key) {
@@ -221,7 +257,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     if has("mono_bold") {
         mono_bold_family.insert(0, "mono_bold".to_string());
     }
+    if has("system_ui_bold") {
+        mono_bold_family.insert(0, "system_ui_bold".to_string());
+    }
 
+    defs.families
+        .insert(FontFamily::Name("sans".into()), sans_family);
     defs.families
         .insert(FontFamily::Name("draw".into()), draw_family);
     defs.families

@@ -1,6 +1,6 @@
 use omadraw::omarchy::{
-    contrast_ratio, plural_category, read_theme_colors, shape_arabic, OmarchyTheme, ThemeSnapshot,
-    Translator,
+    contrast_ratio, plural_category, read_theme_colors, shape_arabic, OmarchyTheme, SystemFont,
+    ThemeSnapshot, Translator,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -310,4 +310,87 @@ fn accessible_text_contrast_across_dark_and_light_themes() {
         contrast_ratio(latte_snap.readable_muted(), latte_snap.surface_bg()) >= 4.5,
         "latte light readable_muted must reach WCAG AA 4.5:1"
     );
+}
+
+#[test]
+fn live_system_font_watcher_reloads_on_fontconfig_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let cfg_home = dir.path().join("xdg_config");
+    let fontconfig_dir = cfg_home.join("fontconfig");
+    std::fs::create_dir_all(&fontconfig_dir).unwrap();
+
+    let ttc_skip = dir.path().join("Fallback.ttc");
+    let font_a = dir.path().join("FontA.ttf");
+    let font_a_bold = dir.path().join("FontA-Bold.ttf");
+    let font_b = dir.path().join("FontB.otf");
+    let font_b_bold = dir.path().join("FontB-Bold.otf");
+    for f in [&ttc_skip, &font_a, &font_a_bold, &font_b, &font_b_bold] {
+        std::fs::write(f, b"dummy").unwrap();
+    }
+
+    let fonts_conf = fontconfig_dir.join("fonts.conf");
+    std::fs::write(&fonts_conf, "FontA\n").unwrap();
+
+    let fake_fc_match = dir.path().join("fake-fc-match");
+    std::fs::write(
+        &fake_fc_match,
+        format!(
+            r#"#!/bin/sh
+conf="$XDG_CONFIG_HOME/fontconfig/fonts.conf"
+sel=$(cat "$conf" 2>/dev/null | tr -d '\n')
+echo "IgnoredTTC	{ttc}"
+if [ "$sel" = "FontB" ]; then
+  if echo "$*" | grep -q "bold"; then
+    echo "FontB,FontB Alt	{fb_bold}"
+  else
+    echo "FontB,FontB Alt	{fb}"
+  fi
+else
+  if echo "$*" | grep -q "bold"; then
+    echo "FontA	{fa_bold}"
+  else
+    echo "FontA	{fa}"
+  fi
+fi
+"#,
+            ttc = ttc_skip.display(),
+            fa = font_a.display(),
+            fa_bold = font_a_bold.display(),
+            fb = font_b.display(),
+            fb_bold = font_b_bold.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_fc_match, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let changes_cb = Arc::clone(&changes);
+    let sys_font = SystemFont::new(
+        Some(fontconfig_dir),
+        Some(fake_fc_match),
+        Some(Arc::new(move || {
+            changes_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+
+    let initial = sys_font.snapshot();
+    assert_eq!(initial.family.as_deref(), Some("FontA"));
+    assert_eq!(initial.regular_path.as_deref(), Some(font_a.as_path()));
+    assert_eq!(initial.bold_path.as_deref(), Some(font_a_bold.as_path()));
+
+    // Rewrite fonts.conf and wait for notify watcher to reload FontB live.
+    std::fs::write(&fonts_conf, "FontB\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && sys_font.snapshot().family.as_deref() != Some("FontB") {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let updated = sys_font.snapshot();
+    assert_eq!(updated.family.as_deref(), Some("FontB"));
+    assert_eq!(updated.regular_path.as_deref(), Some(font_b.as_path()));
+    assert_eq!(updated.bold_path.as_deref(), Some(font_b_bold.as_path()));
+    assert!(changes.load(Ordering::SeqCst) >= 1);
 }
