@@ -51,7 +51,7 @@ fn polyline_d(pts: &[[f32; 2]], close: bool) -> String {
 
 fn svg_font_family(font: FontFamily) -> &'static str {
     match font {
-        FontFamily::Draw => "Noto Sans, sans-serif",
+        FontFamily::Draw => "'L Handwriting', Caveat, Virgil, Noto Sans, sans-serif",
         FontFamily::Sans => "Noto Sans, sans-serif",
         FontFamily::Serif => "Noto Serif, Georgia, serif",
         FontFamily::Mono => "Liberation Mono, monospace",

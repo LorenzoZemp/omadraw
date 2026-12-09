@@ -21,30 +21,52 @@ pub fn has_nerd_font() -> bool {
     HAS_NERD_FONT.load(Ordering::Relaxed)
 }
 
-/// Installs system Noto / Liberation / Nerd fonts (including Arabic fallback) alongside egui defaults.
+/// Bundled default Hand (`draw_hand`) TrueType font (`L Handwriting`).
+const BUNDLED_HAND_FONT: &[u8] = include_bytes!("../../share/l-handwriting.ttf");
+
+/// Returns user-configured custom Hand (`draw_hand`) font candidate paths in priority order.
+fn user_hand_font_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_path) = std::env::var("OMADRAW_HAND_FONT") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            out.push(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = std::path::PathBuf::from(home);
+        out.push(home.join(".config/omadraw/hand.ttf"));
+        out.push(home.join(".config/omadraw/hand.otf"));
+        out.push(home.join(".local/share/omadraw/hand.ttf"));
+    }
+    out
+}
+
+/// Installs the bundled Hand font (with user override support) and system Noto / Liberation / Nerd
+/// fonts (including Arabic fallback) alongside egui defaults.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
+    let mut loaded = Vec::new();
+
+    for path in user_hand_font_candidates() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            defs.font_data.insert(
+                "draw_hand".to_string(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            loaded.push("draw_hand");
+            break;
+        }
+    }
+    if !loaded.contains(&"draw_hand") {
+        defs.font_data.insert(
+            "draw_hand".to_string(),
+            Arc::new(FontData::from_static(BUNDLED_HAND_FONT)),
+        );
+        loaded.push("draw_hand");
+    }
 
     let candidates: &[(&str, &[&str])] = &[
-        (
-            "draw_hand",
-            &[
-                "/usr/share/fonts/TTF/Caveat-Regular.ttf",
-                "/usr/share/fonts/truetype/caveat/Caveat-Regular.ttf",
-                "/usr/share/fonts/TTF/Kalam-Regular.ttf",
-                "/usr/share/fonts/TTF/ComicNeue-Regular.ttf",
-                "/usr/share/fonts/TTF/Virgil.ttf",
-                "/usr/share/fonts/noto/NotoSerif-Italic.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf",
-                "/usr/share/fonts/liberation/LiberationSerif-Italic.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
-                "/usr/share/fonts/noto/NotoSans-Italic.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
-                "/usr/share/fonts/Adwaita/AdwaitaSans-Italic.ttf",
-                "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-            ],
-        ),
         (
             "noto_sans",
             &[
@@ -97,8 +119,10 @@ pub fn install_fonts(ctx: &egui::Context) {
         ),
     ];
 
-    let mut loaded = Vec::new();
     for (name, paths) in candidates {
+        if loaded.contains(name) {
+            continue;
+        }
         for p in *paths {
             if let Ok(bytes) = std::fs::read(p) {
                 defs.font_data
