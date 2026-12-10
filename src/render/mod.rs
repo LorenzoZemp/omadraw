@@ -13,8 +13,8 @@ use crate::model::geometry::{
     SnapGuide,
 };
 use crate::model::sketch::{
-    dash_lengths, dashed_polyline, geo_fill_polygon, geo_stroke_polylines,
-    hachure_lines_for_polygon, smooth_freehand_polyline, styled_segment,
+    dash_lengths, dashed_draw_points, dashed_polyline, geo_fill_polygon, geo_stroke_polylines,
+    hachure_lines_for_polygon, smooth_freehand_points, stroke_width_for_pressure, styled_segment,
 };
 use crate::model::{
     ArrowRouting, Arrowhead, Camera, CommentAnchor, DashStyle, Document, FillStyle, FontFamily,
@@ -679,25 +679,23 @@ fn paint_shape(
         ShapeKind::Draw {
             points, is_closed, ..
         } => {
+            let base_screen_w = shape.style.size.px() * vp.camera.zoom;
             if points.len() == 1 {
-                paint_rounded_stroke(
-                    painter,
-                    &[to_screen(points[0].x, points[0].y)],
-                    stroke,
-                    false,
-                );
+                let pt = points[0];
+                let w = stroke_width_for_pressure(base_screen_w, pt.p).max(0.5);
+                paint_variable_stroke(painter, &[(to_screen(pt.x, pt.y), w)], stroke_col, false);
             } else if points.len() >= 2 {
-                let raw: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
-                let smooth = smooth_freehand_polyline(&raw, *is_closed);
-                let screen_pts: Vec<Pos2> = smooth.iter().copied().map(to_screen_pt).collect();
-                if smooth.len() >= 3 {
+                let smooth = smooth_freehand_points(points, *is_closed);
+                let smooth_xy: Vec<[f32; 2]> = smooth.iter().map(|p| [p.x, p.y]).collect();
+                let screen_pts: Vec<Pos2> = smooth_xy.iter().copied().map(to_screen_pt).collect();
+                if smooth_xy.len() >= 3 {
                     if let Some(fill) =
                         fill_color_for(theme, shape.style.color, shape.style.fill, opacity)
                     {
                         let center = to_screen_pt(local_b.center());
                         paint_polygon_filled(painter, &screen_pts, fill, center);
                     } else if shape.style.fill == FillStyle::Pattern {
-                        let hachure = hachure_lines_for_polygon(&smooth, 9.0);
+                        let hachure = hachure_lines_for_polygon(&smooth_xy, 9.0);
                         let h_stroke = Stroke::new(
                             (stroke_w * 0.65).max(1.0),
                             apply_opacity(stroke_col, 0.48),
@@ -712,18 +710,29 @@ fn paint_shape(
                         }
                     }
                 }
+                let to_width_pts = |sub: &[crate::model::DrawPoint]| -> Vec<(Pos2, f32)> {
+                    sub.iter()
+                        .map(|pt| {
+                            (
+                                to_screen(pt.x, pt.y),
+                                stroke_width_for_pressure(base_screen_w, pt.p).max(0.5),
+                            )
+                        })
+                        .collect()
+                };
                 match shape.style.dash {
                     DashStyle::Dashed | DashStyle::Dotted => {
                         let (d, g) = dash_lengths(shape.style.dash, shape.style.size.px());
-                        for sub in dashed_polyline(&smooth, d, g, *is_closed) {
+                        for sub in dashed_draw_points(&smooth, d, g, *is_closed) {
                             if sub.len() >= 2 {
-                                let pts: Vec<Pos2> = sub.into_iter().map(to_screen_pt).collect();
-                                paint_rounded_stroke(painter, &pts, stroke, false);
+                                let wpts = to_width_pts(&sub);
+                                paint_variable_stroke(painter, &wpts, stroke_col, false);
                             }
                         }
                     }
                     DashStyle::Draw | DashStyle::Solid => {
-                        paint_rounded_stroke(painter, &screen_pts, stroke, *is_closed);
+                        let wpts = to_width_pts(&smooth);
+                        paint_variable_stroke(painter, &wpts, stroke_col, *is_closed);
                     }
                 }
             }
@@ -1168,6 +1177,328 @@ fn paint_rounded_stroke(painter: &Painter, pts: &[Pos2], stroke: Stroke, closed:
             })
             .collect();
         emit_fan(&mut mesh, center_pt, &join_dirs);
+    }
+
+    painter.add(mesh);
+}
+
+fn paint_variable_stroke(painter: &Painter, pts: &[(Pos2, f32)], color: Color32, closed: bool) {
+    if pts.is_empty() || color == Color32::TRANSPARENT {
+        return;
+    }
+
+    let mut clean: Vec<(Pos2, f32)> = Vec::with_capacity(pts.len());
+    for &(p, w) in pts {
+        if clean
+            .last()
+            .is_none_or(|&(prev, _)| prev.distance(p) >= 0.25)
+        {
+            clean.push((p, w));
+        }
+    }
+    if closed && clean.len() > 2 && clean[0].0.distance(clean.last().unwrap().0) < 0.25 {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        return;
+    }
+
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let aa = 1.0 / ppp;
+    struct PtStyle {
+        col: Color32,
+        r_in: f32,
+        r_out: f32,
+        r_nom: f32,
+    }
+    let styles: Vec<PtStyle> = clean
+        .iter()
+        .map(|&(_, w)| {
+            let w = w.max(0.0);
+            if w < aa {
+                let alpha = (w / aa).clamp(0.0, 1.0);
+                PtStyle {
+                    col: apply_opacity(color, alpha),
+                    r_in: 0.0,
+                    r_out: aa,
+                    r_nom: aa * 0.5,
+                }
+            } else {
+                PtStyle {
+                    col: color,
+                    r_in: (w * 0.5 - aa * 0.5).max(0.0),
+                    r_out: w * 0.5 + aa * 0.5,
+                    r_nom: w * 0.5,
+                }
+            }
+        })
+        .collect();
+
+    let mut mesh = Mesh::default();
+
+    let emit_fan = |mesh: &mut Mesh, center: Pos2, st: &PtStyle, dirs: &[Vec2]| {
+        if dirs.len() < 2 {
+            return;
+        }
+        let c_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos: center,
+            uv: egui::epaint::WHITE_UV,
+            color: st.col,
+        });
+        if st.r_in > 0.0 {
+            let in_base = mesh.vertices.len() as u32;
+            for &d in dirs {
+                mesh.vertices.push(Vertex {
+                    pos: center + d * st.r_in,
+                    uv: egui::epaint::WHITE_UV,
+                    color: st.col,
+                });
+            }
+            let out_base = mesh.vertices.len() as u32;
+            for &d in dirs {
+                mesh.vertices.push(Vertex {
+                    pos: center + d * st.r_out,
+                    uv: egui::epaint::WHITE_UV,
+                    color: Color32::TRANSPARENT,
+                });
+            }
+            for i in 0..(dirs.len() as u32 - 1) {
+                mesh.indices
+                    .extend_from_slice(&[c_idx, in_base + i, in_base + i + 1]);
+                mesh.indices.extend_from_slice(&[
+                    in_base + i,
+                    out_base + i,
+                    out_base + i + 1,
+                    in_base + i,
+                    out_base + i + 1,
+                    in_base + i + 1,
+                ]);
+            }
+        } else {
+            let out_base = mesh.vertices.len() as u32;
+            for &d in dirs {
+                mesh.vertices.push(Vertex {
+                    pos: center + d * st.r_out,
+                    uv: egui::epaint::WHITE_UV,
+                    color: Color32::TRANSPARENT,
+                });
+            }
+            for i in 0..(dirs.len() as u32 - 1) {
+                mesh.indices
+                    .extend_from_slice(&[c_idx, out_base + i, out_base + i + 1]);
+            }
+        }
+    };
+
+    if clean.len() == 1 {
+        let st = &styles[0];
+        let steps = ((st.r_out * 2.0).ceil() as usize).clamp(12, 24);
+        let dirs: Vec<Vec2> = (0..=steps)
+            .map(|i| {
+                let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                Vec2::new(a.cos(), a.sin())
+            })
+            .collect();
+        emit_fan(&mut mesh, clean[0].0, st, &dirs);
+        painter.add(mesh);
+        return;
+    }
+
+    let n_pts = clean.len();
+    let seg_count = if closed { n_pts } else { n_pts - 1 };
+
+    struct SegGeom {
+        u: Vec2,
+        n: Vec2,
+        phi: f32,
+        n_pos: Vec2,
+        n_neg: Vec2,
+        swallowed: bool,
+    }
+
+    let mut segs = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let j = (i + 1) % n_pts;
+        let a = clean[i].0;
+        let b = clean[j].0;
+        let diff = b - a;
+        let d = diff.length().max(1e-4);
+        let u = diff / d;
+        let n = Vec2::new(-u.y, u.x);
+        let raw_sin = (styles[i].r_nom - styles[j].r_nom) / d;
+        let swallowed = raw_sin.abs() >= 0.95;
+        let sin_phi = raw_sin.clamp(-0.95, 0.95);
+        let phi = sin_phi.asin();
+        let cos_phi = (1.0 - sin_phi * sin_phi).sqrt();
+        let n_pos = n * cos_phi + u * sin_phi;
+        let n_neg = -n * cos_phi + u * sin_phi;
+        segs.push(SegGeom {
+            u,
+            n,
+            phi,
+            n_pos,
+            n_neg,
+            swallowed,
+        });
+    }
+
+    let emit_full_disc = |mesh: &mut Mesh, center: Pos2, st: &PtStyle| {
+        let steps = ((st.r_out * 2.0).ceil() as usize).clamp(12, 24);
+        let dirs: Vec<Vec2> = (0..=steps)
+            .map(|k| {
+                let a = (k as f32 / steps as f32) * std::f32::consts::TAU;
+                Vec2::new(a.cos(), a.sin())
+            })
+            .collect();
+        emit_fan(mesh, center, st, &dirs);
+    };
+
+    let emit_rotated_fan =
+        |mesh: &mut Mesh, center: Pos2, st: &PtStyle, from_n: Vec2, delta_angle: f32| {
+            let steps = ((delta_angle.abs() * st.r_out / 1.5).ceil() as usize).clamp(2, 24);
+            let dirs: Vec<Vec2> = (0..=steps)
+                .map(|k| {
+                    let a = delta_angle * (k as f32 / steps as f32);
+                    let (s, c) = a.sin_cos();
+                    Vec2::new(from_n.x * c - from_n.y * s, from_n.x * s + from_n.y * c).normalized()
+                })
+                .collect();
+            emit_fan(mesh, center, st, &dirs);
+        };
+
+    for (i, sg) in segs.iter().enumerate() {
+        let j = (i + 1) % n_pts;
+        let a = clean[i].0;
+        let b = clean[j].0;
+        let sa = &styles[i];
+        let sb = &styles[j];
+        if sg.swallowed {
+            emit_full_disc(&mut mesh, a, sa);
+            emit_full_disc(&mut mesh, b, sb);
+            continue;
+        }
+        let base = mesh.vertices.len() as u32;
+
+        // Spine-split 10-vertex segment: endpoints `a` and `b` are included on the centerline
+        // so tapered trapezoids always meet cleanly at segment boundaries with zero slits.
+        let inner = [
+            (a, sa.col),
+            (b, sb.col),
+            (a + sg.n_pos * sa.r_in, sa.col),
+            (b + sg.n_pos * sb.r_in, sb.col),
+            (b + sg.n_neg * sb.r_in, sb.col),
+            (a + sg.n_neg * sa.r_in, sa.col),
+        ];
+        for (pos, col) in inner {
+            mesh.vertices.push(Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color: col,
+            });
+        }
+        let outer = [
+            a + sg.n_pos * sa.r_out,
+            b + sg.n_pos * sb.r_out,
+            b + sg.n_neg * sb.r_out,
+            a + sg.n_neg * sb.r_out,
+        ];
+        for pos in outer {
+            mesh.vertices.push(Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+        }
+
+        // Top core quad (`a -> a_pos -> b_pos -> b`)
+        mesh.indices
+            .extend_from_slice(&[base, base + 2, base + 3, base, base + 3, base + 1]);
+        // Bottom core quad (`a -> b -> b_neg -> a_neg`)
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 4, base, base + 4, base + 5]);
+        // Top AA feather quad
+        mesh.indices.extend_from_slice(&[
+            base + 2,
+            base + 6,
+            base + 7,
+            base + 2,
+            base + 7,
+            base + 3,
+        ]);
+        // Bottom AA feather quad
+        mesh.indices.extend_from_slice(&[
+            base + 5,
+            base + 4,
+            base + 8,
+            base + 5,
+            base + 8,
+            base + 9,
+        ]);
+    }
+
+    if !closed {
+        let s0 = &styles[0];
+        let sg0 = &segs[0];
+        if sg0.swallowed {
+            emit_full_disc(&mut mesh, clean[0].0, s0);
+        } else {
+            let cap_steps0 = ((s0.r_out * 1.5).ceil() as usize).clamp(8, 20);
+            let a0_start = std::f32::consts::FRAC_PI_2 - sg0.phi;
+            let a0_end = 3.0 * std::f32::consts::FRAC_PI_2 + sg0.phi;
+            let start_dirs: Vec<Vec2> = (0..=cap_steps0)
+                .map(|k| {
+                    let t = k as f32 / cap_steps0 as f32;
+                    let a = a0_start + (a0_end - a0_start) * t;
+                    sg0.u * a.cos() + sg0.n * a.sin()
+                })
+                .collect();
+            emit_fan(&mut mesh, clean[0].0, s0, &start_dirs);
+        }
+
+        let sl = &styles[n_pts - 1];
+        let sgl = &segs[seg_count - 1];
+        if sgl.swallowed {
+            emit_full_disc(&mut mesh, clean[n_pts - 1].0, sl);
+        } else {
+            let cap_stepsl = ((sl.r_out * 1.5).ceil() as usize).clamp(8, 20);
+            let al_end = std::f32::consts::FRAC_PI_2 - sgl.phi;
+            let al_start = -al_end;
+            let end_dirs: Vec<Vec2> = (0..=cap_stepsl)
+                .map(|k| {
+                    let t = k as f32 / cap_stepsl as f32;
+                    let a = al_start + (al_end - al_start) * t;
+                    sgl.u * a.cos() + sgl.n * a.sin()
+                })
+                .collect();
+            emit_fan(&mut mesh, clean[n_pts - 1].0, sl, &end_dirs);
+        }
+    }
+
+    let join_start = if closed { 0 } else { 1 };
+    let join_end = if closed { n_pts } else { n_pts - 1 };
+    for i in join_start..join_end {
+        let prev_seg = if i == 0 { seg_count - 1 } else { i - 1 };
+        let next_seg = i;
+        let prev = &segs[prev_seg];
+        let next = &segs[next_seg];
+        let st = &styles[i];
+        let center_pt = clean[i].0;
+
+        if prev.swallowed || next.swallowed || prev.u.dot(next.u) < -0.999 {
+            emit_full_disc(&mut mesh, center_pt, st);
+            continue;
+        }
+
+        let turn = (prev.u.x * next.u.y - prev.u.y * next.u.x).atan2(prev.u.dot(next.u));
+        let delta_pos = turn + prev.phi - next.phi;
+        if delta_pos < -1e-4 {
+            emit_rotated_fan(&mut mesh, center_pt, st, prev.n_pos, delta_pos);
+        }
+        let delta_neg = turn + next.phi - prev.phi;
+        if delta_neg > 1e-4 {
+            emit_rotated_fan(&mut mesh, center_pt, st, prev.n_neg, delta_neg);
+        }
     }
 
     painter.add(mesh);

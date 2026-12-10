@@ -1902,12 +1902,16 @@ dependencies = [
  "egui",
  "image",
  "notify",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tiny_http",
  "unicode-bidi",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "zip",
 ]
 

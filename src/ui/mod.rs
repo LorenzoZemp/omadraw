@@ -19,6 +19,7 @@ use crate::model::geometry::{
     shape_local_bounds, shape_world_bounds, shape_world_origin, shapes_in_marquee, ungroup_shapes,
     Aabb, AlignOp, Axis, SnapGuide, ZOrderOp,
 };
+use crate::model::sketch::StrokeVelocityTracker;
 use crate::model::{
     new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, Camera, CommentAnchor, DashStyle,
     Document, DrawPoint, FillStyle, FontFamily, GeoKind, History, PaletteColor, Shape, ShapeKind,
@@ -27,6 +28,7 @@ use crate::model::{
 use crate::omarchy::{
     read_clipboard_image, read_clipboard_text, write_clipboard_image, FilePicker, OmarchyTheme,
     PortalFilePicker, SystemFont, SystemFontSnapshot, ThemeSnapshot, Translator,
+    WaylandGestureListener,
 };
 use crate::render::headless::{install_fonts_with_system, render_canvas_png, render_egui_ui_png};
 use crate::render::svg::export_svg;
@@ -132,6 +134,8 @@ pub enum DragInteraction {
     },
     Draw {
         points: Vec<DrawPoint>,
+        velocity: StrokeVelocityTracker,
+        last_push_time: f64,
     },
     Erase {
         trail: Vec<[f32; 2]>,
@@ -235,6 +239,7 @@ pub struct OmadrawApp {
 
     pub portal_tx: Sender<PortalResult>,
     pub portal_rx: Receiver<PortalResult>,
+    pub wayland_gestures: Option<WaylandGestureListener>,
 
     pub shared_board: Option<Arc<Mutex<SharedBoard>>>,
     pub server_handle: Option<AgentServerHandle>,
@@ -331,6 +336,7 @@ impl OmadrawApp {
             toast: None,
             portal_tx,
             portal_rx,
+            wayland_gestures: None,
             shared_board: None,
             server_handle: None,
             last_synced_version: 1,
@@ -356,6 +362,12 @@ impl OmadrawApp {
     /// Replaces the live `SystemFont` watcher (e.g., to attach a GUI repaint callback or fake font).
     pub fn with_system_font(mut self, system_font: SystemFont) -> Self {
         self.system_font = system_font;
+        self
+    }
+
+    /// Attaches a native Wayland pointer-gesture listener (e.g., trackpad pinch-to-zoom).
+    pub fn with_wayland_gestures(mut self, gestures: Option<WaylandGestureListener>) -> Self {
+        self.wayland_gestures = gestures;
         self
     }
 
@@ -1879,44 +1891,118 @@ impl OmadrawApp {
             self.hovered_shape_id = None;
         }
 
-        // Exact tldraw wheel & trackpad gestures:
-        // - Pinch or Ctrl/Cmd + scroll => zoom anchored at cursor
+        // Always drain native Wayland pinch deltas even when not hovered over canvas so stale
+        // gestures never accumulate while interacting with HUD panels.
+        let wl_pinch = self
+            .wayland_gestures
+            .as_ref()
+            .map(WaylandGestureListener::take_delta)
+            .unwrap_or_default();
+
+        // Wheel & trackpad gestures:
+        // - Pinch (Wayland zwp_pointer_gestures_v1 / winit Event::Zoom / multi-touch) or Ctrl/Cmd + scroll => zoom anchored at cursor
         // - Shift + scroll => horizontal pan
-        // - Plain scroll / two-finger trackpad scroll => pan
+        // - Plain scroll / two-finger trackpad scroll => immediate, responsive pan (bypasses egui's 8px smoothing stutter and compensates for Hyprland/Omarchy's 0.4 touchpad scroll_factor)
         if canvas_hovered {
-            let (scroll_delta, zoom_delta, modifiers) =
-                ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
-            let pinch_zoom = (zoom_delta - 1.0).abs() > 0.001;
-            let ctrl_wheel = (modifiers.ctrl || modifiers.command) && scroll_delta.y.abs() > 0.01;
-            if pinch_zoom || ctrl_wheel {
-                let factor = if pinch_zoom {
-                    zoom_delta
-                } else {
-                    (1.0 + scroll_delta.y * 0.0025).clamp(0.7, 1.4)
-                };
+            const TRACKPAD_PAN_GAIN: f32 = 2.5;
+            const LINE_PAN_STEP: f32 = 48.0;
+            const TRACKPAD_ZOOM_SENSITIVITY: f32 = 0.008;
+            const LINE_ZOOM_SENSITIVITY: f32 = 0.14;
+
+            let (mut zoom_factor, mut pan_delta) = ctx.input(|i| {
+                let mut zoom_factor = wl_pinch.zoom_factor;
+                let mut pan_delta = Vec2::new(wl_pinch.pan_delta[0], wl_pinch.pan_delta[1]);
+                if let Some(mt) = i.multi_touch() {
+                    zoom_factor *= mt.zoom_delta;
+                }
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Zoom(f) => {
+                            zoom_factor *= *f;
+                        }
+                        egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } => {
+                            let is_ctrl = modifiers.ctrl
+                                || modifiers.command
+                                || i.modifiers.ctrl
+                                || i.modifiers.command;
+                            let is_shift = modifiers.shift || i.modifiers.shift;
+                            match unit {
+                                egui::MouseWheelUnit::Point => {
+                                    if is_ctrl {
+                                        zoom_factor *= (delta.y * TRACKPAD_ZOOM_SENSITIVITY)
+                                            .exp()
+                                            .clamp(0.5, 2.0);
+                                    } else if is_shift {
+                                        let dx = if delta.x.abs() > 0.1 {
+                                            delta.x
+                                        } else {
+                                            delta.y
+                                        };
+                                        pan_delta.x += dx * TRACKPAD_PAN_GAIN;
+                                    } else {
+                                        pan_delta += *delta * TRACKPAD_PAN_GAIN;
+                                    }
+                                }
+                                egui::MouseWheelUnit::Line => {
+                                    if is_ctrl {
+                                        zoom_factor *=
+                                            (delta.y * LINE_ZOOM_SENSITIVITY).exp().clamp(0.5, 2.0);
+                                    } else if is_shift {
+                                        let dx = if delta.x.abs() > 0.1 {
+                                            delta.x
+                                        } else {
+                                            delta.y
+                                        };
+                                        pan_delta.x += dx * LINE_PAN_STEP;
+                                    } else {
+                                        pan_delta += *delta * LINE_PAN_STEP;
+                                    }
+                                }
+                                egui::MouseWheelUnit::Page => {
+                                    let page_h = vp.canvas_rect.height().max(400.0);
+                                    if is_ctrl {
+                                        zoom_factor *= (delta.y * 0.35).exp().clamp(0.5, 2.0);
+                                    } else if is_shift {
+                                        pan_delta.x += (delta.x + delta.y) * page_h * 0.5;
+                                    } else {
+                                        pan_delta += *delta * page_h * 0.5;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (zoom_factor, pan_delta)
+            });
+
+            if !zoom_factor.is_finite() {
+                zoom_factor = 1.0;
+            }
+            if !pan_delta.x.is_finite() || !pan_delta.y.is_finite() {
+                pan_delta = Vec2::ZERO;
+            }
+
+            if (zoom_factor - 1.0).abs() > 1e-4 {
                 let anchor_screen = ctx.pointer_hover_pos().unwrap_or(vp.canvas_rect.center());
                 let before_world = vp.screen_to_world(anchor_screen);
                 if let Some(page) = self.doc.active_page_mut() {
-                    page.camera.zoom = (page.camera.zoom * factor).clamp(0.1, 8.0);
+                    page.camera.zoom = (page.camera.zoom * zoom_factor).clamp(0.1, 8.0);
                     let vp_after = ViewportTransform::new(vp.canvas_rect, page.camera);
                     let after_world = vp_after.screen_to_world(anchor_screen);
                     page.camera.x += before_world[0] - after_world[0];
                     page.camera.y += before_world[1] - after_world[1];
                 }
-            } else if scroll_delta.x.abs() > 0.01 || scroll_delta.y.abs() > 0.01 {
+            }
+            if pan_delta.x.abs() > 0.01 || pan_delta.y.abs() > 0.01 {
                 if let Some(page) = self.doc.active_page_mut() {
                     let zoom = page.camera.zoom.max(0.05);
-                    if modifiers.shift {
-                        let dx = if scroll_delta.x.abs() > 0.1 {
-                            scroll_delta.x
-                        } else {
-                            scroll_delta.y
-                        };
-                        page.camera.x -= dx / zoom;
-                    } else {
-                        page.camera.x -= scroll_delta.x / zoom;
-                        page.camera.y -= scroll_delta.y / zoom;
-                    }
+                    page.camera.x -= pan_delta.x / zoom;
+                    page.camera.y -= pan_delta.y / zoom;
                 }
             }
         }
@@ -2323,12 +2409,15 @@ impl OmadrawApp {
                 }
             }
             Tool::Draw => {
+                let now = ctx.input(|i| i.time);
                 self.interaction = Some(DragInteraction::Draw {
                     points: vec![DrawPoint {
                         x: world[0],
                         y: world[1],
                         p: 0.5,
                     }],
+                    velocity: StrokeVelocityTracker::new([pos.x, pos.y], now),
+                    last_push_time: now,
                 });
             }
             Tool::Eraser => {
@@ -2446,7 +2535,7 @@ impl OmadrawApp {
         let world = vp.screen_to_world(pos);
         let grid_step = if self.snap_to_grid { Some(24.0) } else { None };
         let tol = 14.0 / vp.camera.zoom.max(0.2);
-        let shift = ctx.input(|i| i.modifiers.shift);
+        let (shift, now) = ctx.input(|i| (i.modifiers.shift, i.time));
 
         // Pre-resolve binding target & record lazy undo snapshots before taking &mut self.interaction.
         let mut need_undo = false;
@@ -2684,7 +2773,12 @@ impl OmadrawApp {
                     world
                 };
             }
-            DragInteraction::Draw { points } => {
+            DragInteraction::Draw {
+                points,
+                velocity,
+                last_push_time,
+            } => {
+                velocity.observe([pos.x, pos.y], now);
                 let last = points.last().copied();
                 let should_push = match last {
                     Some(lp) => {
@@ -2693,11 +2787,19 @@ impl OmadrawApp {
                     None => true,
                 };
                 if should_push {
+                    let dt = (now - *last_push_time).max(0.0) as f32;
+                    let (p, just_init) = velocity.sample_pressure(dt);
+                    if just_init {
+                        if let Some(first) = points.first_mut() {
+                            first.p = p;
+                        }
+                    }
                     points.push(DrawPoint {
                         x: world[0],
                         y: world[1],
-                        p: 0.5,
+                        p,
                     });
+                    *last_push_time = now;
                 }
             }
             DragInteraction::Erase { trail, hit_ids } => {
@@ -2887,7 +2989,7 @@ impl OmadrawApp {
                 self.selected_ids.insert(id);
                 self.tool = Tool::Select;
             }
-            DragInteraction::Draw { points } => {
+            DragInteraction::Draw { points, .. } => {
                 if points.len() < 2 {
                     return;
                 }
@@ -3066,7 +3168,7 @@ impl OmadrawApp {
                     ],
                 },
             ),
-            Some(DragInteraction::Draw { points }) => Shape::new(
+            Some(DragInteraction::Draw { points, .. }) => Shape::new(
                 "draft",
                 0.0,
                 0.0,

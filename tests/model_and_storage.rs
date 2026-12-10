@@ -4,11 +4,14 @@ use omadraw::model::geometry::{
     Axis,
 };
 use omadraw::model::sketch::{
-    geo_outline_polygon, geo_stroke_polylines, hachure_lines_for_polygon, smooth_freehand_polyline,
+    dashed_draw_points, geo_outline_polygon, geo_stroke_polylines, hachure_lines_for_polygon,
+    has_non_default_pressure, smooth_freehand_points, smooth_freehand_polyline,
+    stroke_width_for_pressure, variable_stroke_outline_contours, velocity_to_pressure,
+    StrokeVelocityTracker,
 };
 use omadraw::model::{
-    new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, DashStyle, Document, GeoKind, History,
-    Shape, ShapeKind, TextAlign, VerticalAlign,
+    new_id, ArrowRouting, ArrowTerminal, Arrowhead, Binding, DashStyle, Document, DrawPoint,
+    GeoKind, History, Shape, ShapeKind, TextAlign, VerticalAlign,
 };
 use omadraw::storage::{add_image_asset, load_document, save_document};
 use std::io::Read;
@@ -390,4 +393,133 @@ fn tldr_json_best_effort_import() {
     assert_eq!(doc.pages[0].name, "Main Page");
     assert_eq!(doc.pages[0].shapes.len(), 3);
     assert_eq!(doc.pages[0].bindings.len(), 2);
+}
+
+#[test]
+fn velocity_pressure_and_variable_stroke_helpers() {
+    // Slow movement -> thick (near 1.0); fast flicks -> thin (near 0.05)
+    let p_still = velocity_to_pressure(0.0);
+    let p_slow = velocity_to_pressure(60.0);
+    let p_med = velocity_to_pressure(250.0);
+    let p_fast = velocity_to_pressure(2400.0);
+    assert!((p_still - 1.0).abs() < 1e-4);
+    assert!(p_slow > 0.85);
+    assert!((p_med - 0.5).abs() < 1e-4);
+    assert!(p_fast <= 0.06);
+    assert!(p_fast >= 0.05);
+
+    // Default p = 0.5 preserves exact base_width; fast flicks thin down to 0.50x
+    assert!((stroke_width_for_pressure(10.0, 0.5) - 10.0).abs() < 1e-4);
+    assert!((stroke_width_for_pressure(10.0, 1.0) - 14.0).abs() < 1e-4);
+    assert!((stroke_width_for_pressure(10.0, 0.0) - 5.0).abs() < 1e-4);
+
+    let uniform = vec![
+        DrawPoint {
+            x: 0.0,
+            y: 0.0,
+            p: 0.5,
+        },
+        DrawPoint {
+            x: 50.0,
+            y: 0.0,
+            p: 0.5,
+        },
+    ];
+    assert!(!has_non_default_pressure(&uniform));
+
+    let raw = vec![
+        DrawPoint {
+            x: 0.0,
+            y: 0.0,
+            p: 0.95,
+        },
+        DrawPoint {
+            x: 20.0,
+            y: 0.0,
+            p: 0.5,
+        },
+        DrawPoint {
+            x: 40.0,
+            y: 25.0,
+            p: 0.2,
+        },
+        DrawPoint {
+            x: 60.0,
+            y: 25.0,
+            p: 0.8,
+        },
+    ];
+    assert!(has_non_default_pressure(&raw));
+    let smooth = smooth_freehand_points(&raw, false);
+    assert!(smooth.len() > raw.len());
+    assert!((smooth.first().unwrap().p - 0.95).abs() < 1e-4);
+    assert!((smooth.last().unwrap().p - 0.8).abs() < 1e-4);
+
+    let dashes = dashed_draw_points(&smooth, 10.0, 6.0, false);
+    assert!(dashes.len() >= 2);
+    assert!(dashes.iter().all(|seg| seg.len() >= 2));
+
+    let open_contours = variable_stroke_outline_contours(&smooth, 6.0, false);
+    assert_eq!(open_contours.len(), 1);
+    assert!(open_contours[0].len() > 20);
+
+    let closed_contours = variable_stroke_outline_contours(&raw, 6.0, true);
+    assert_eq!(closed_contours.len(), 2);
+}
+
+#[test]
+fn stroke_velocity_tracker_handles_high_hz_and_repeated_midstroke_flicks() {
+    let mut t = 0.0_f64;
+    let mut x = 0.0_f32;
+    let mut tracker = StrokeVelocityTracker::new([x, 0.0], t);
+
+    // 1. High-rate 1000Hz fast flick (2.5px per 1ms = 2500 pts/s) with interleaved 0-move frames
+    for _ in 0..20 {
+        t += 0.0005;
+        tracker.observe([x, 0.0], t);
+        t += 0.0005;
+        x += 2.5;
+        tracker.observe([x, 0.0], t);
+        let (p, _) = tracker.sample_pressure(0.001);
+        let _ = p;
+    }
+    assert!(
+        tracker.current_speed() > 2000.0,
+        "1000Hz flick speed should stay >2000 pts/s, got {}",
+        tracker.current_speed()
+    );
+    let (p_fast1, _) = tracker.sample_pressure(0.001);
+    assert!(
+        p_fast1 < 0.12,
+        "1000Hz fast flick should reach thin pressure (<0.12), got {p_fast1:.3}"
+    );
+
+    // 2. Slow deliberate movement (1px per 20ms = 50 pts/s for 200ms) -> thick (>0.80)
+    for _ in 0..10 {
+        t += 0.020;
+        x += 1.0;
+        tracker.observe([x, 0.0], t);
+    }
+    let (p_slow, _) = tracker.sample_pressure(0.200);
+    assert!(
+        p_slow > 0.80,
+        "slow movement should climb to thick pressure (>0.80), got {p_slow:.3}"
+    );
+
+    // 3. Pause 200ms (4x 50ms stationary frames), then mid-stroke fast flick for 50ms -> thin (<0.15)
+    for _ in 0..4 {
+        t += 0.050;
+        tracker.observe([x, 0.0], t);
+    }
+    let mut p_mid_flick = p_slow;
+    for _ in 0..10 {
+        t += 0.005;
+        x += 15.0;
+        tracker.observe([x, 0.0], t);
+        p_mid_flick = tracker.sample_pressure(0.005).0;
+    }
+    assert!(
+        p_mid_flick < 0.15,
+        "mid-stroke flick after pause must thin down (<0.15), got {p_mid_flick:.3}"
+    );
 }

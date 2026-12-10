@@ -30,6 +30,12 @@ unicode-bidi = "0.3"
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
 [profile.release]
 opt-level = "z"
 lto = true

@@ -1999,3 +1999,283 @@ fn ui_font_follows_system_font_and_updates_live() {
         "Canvas FontFamily::Sans metrics must remain invariant"
     );
 }
+
+fn step_ui_dt(
+    ctx: &egui::Context,
+    app: &mut OmadrawApp,
+    t: &mut f64,
+    dt: f64,
+    events: Vec<egui::Event>,
+) {
+    *t += dt;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        time: Some(*t),
+        modifiers: egui::Modifiers::NONE,
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |c| app.ui_frame(c));
+}
+
+#[test]
+fn draw_tool_velocity_varies_width_and_is_zoom_invariant() {
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.shapes.clear();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+    }
+    app.tool = Tool::Draw;
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    for _ in 0..2 {
+        step_ui_dt(&ctx, &mut app, &mut t, 0.04, vec![]);
+    }
+
+    let draw_stroke = |ctx: &egui::Context,
+                       app: &mut OmadrawApp,
+                       t: &mut f64,
+                       segments: &[(f32, f32, usize, f64)]|
+     -> Vec<f32> {
+        let start = egui::pos2(240.0, 400.0);
+        step_ui_dt(
+            ctx,
+            app,
+            t,
+            0.02,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut cur = start;
+        for &(dx, dy, steps, dt) in segments {
+            for _ in 0..steps {
+                cur.x += dx;
+                cur.y += dy;
+                step_ui_dt(ctx, app, t, dt, vec![egui::Event::PointerMoved(cur)]);
+            }
+        }
+        step_ui_dt(
+            ctx,
+            app,
+            t,
+            0.02,
+            vec![egui::Event::PointerButton {
+                pos: cur,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let shape = app.doc.active_page().unwrap().shapes.last().unwrap();
+        match &shape.kind {
+            ShapeKind::Draw { points, .. } => points.iter().map(|pt| pt.p).collect(),
+            other => panic!("expected Draw shape, got {other:?}"),
+        }
+    };
+
+    // (a) Slow drag vs fast drag
+    let slow_ps = draw_stroke(&ctx, &mut app, &mut t, &[(4.0, 0.0, 12, 0.08)]); // 50 pts/s
+    let slow_mean = slow_ps.iter().sum::<f32>() / slow_ps.len() as f32;
+    assert!(
+        slow_mean > 0.85,
+        "slow deliberate drag should have thick pressure (>0.85), got {slow_mean:.3}"
+    );
+
+    let fast_ps = draw_stroke(&ctx, &mut app, &mut t, &[(40.0, 0.0, 12, 0.016)]); // 2500 pts/s
+    let fast_mean = fast_ps.iter().sum::<f32>() / fast_ps.len() as f32;
+    assert!(
+        fast_mean < 0.35,
+        "fast drag should have thin pressure (<0.35), got {fast_mean:.3}"
+    );
+    assert!(slow_mean > fast_mean + 0.5);
+
+    // (b) Alternating fast -> slow -> mid-stroke high-rate fast flick -> slow
+    let taper_ps = draw_stroke(
+        &ctx,
+        &mut app,
+        &mut t,
+        &[
+            (15.0, 0.0, 8, 0.005), // 3000 pts/s initial flick
+            (2.6, 0.0, 8, 0.05),   // 52 pts/s slow
+            (6.0, 0.0, 25, 0.002), // 3000 pts/s high-rate mid-stroke flick
+            (-2.6, 0.0, 8, 0.05),  // 52 pts/s slow return
+        ],
+    );
+    assert_eq!(taper_ps.len(), 50);
+    let min_in = |s: &[f32]| s.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_in = |s: &[f32]| s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        min_in(&taper_ps[..9]) < 0.20,
+        "initial flick must be thin (<0.20), got {:.3}",
+        min_in(&taper_ps[..9])
+    );
+    assert!(
+        max_in(&taper_ps[9..17]) > 0.80,
+        "first slow segment must thicken (>0.80), got {:.3}",
+        max_in(&taper_ps[9..17])
+    );
+    assert!(
+        min_in(&taper_ps[17..42]) < 0.20,
+        "mid-stroke high-rate flick must thin down (<0.20), got {:.3}",
+        min_in(&taper_ps[17..42])
+    );
+    assert!(
+        max_in(&taper_ps[42..]) > 0.80,
+        "final slow segment must thicken (>0.80), got {:.3}",
+        max_in(&taper_ps[42..])
+    );
+
+    // (c) Screen-space velocity invariance across zoom levels (0.5x vs 2.0x)
+    app.doc.active_page_mut().unwrap().camera.zoom = 0.5;
+    let ps_zoom_out = draw_stroke(&ctx, &mut app, &mut t, &[(8.0, 0.0, 15, 0.02)]); // 400 pts/s
+    app.doc.active_page_mut().unwrap().camera.zoom = 2.0;
+    let ps_zoom_in = draw_stroke(&ctx, &mut app, &mut t, &[(8.0, 0.0, 15, 0.02)]); // 400 pts/s
+    let p_out = *ps_zoom_out.last().unwrap();
+    let p_in = *ps_zoom_in.last().unwrap();
+    assert!(
+        (p_out - p_in).abs() < 0.02,
+        "screen-space velocity should be zoom-invariant: zoom 0.5 -> {p_out:.4}, zoom 2.0 -> {p_in:.4}"
+    );
+}
+
+#[test]
+fn trackpad_scroll_is_immediate_responsive_and_pinch_zooms_at_cursor() {
+    use omadraw::omarchy::{PinchDelta, WaylandGestureListener};
+    use omadraw::render::ViewportTransform;
+
+    let dark_toml = "background = \"#0e0e10\"\nforeground = \"#e6e6e9\"\naccent = \"#FFD60A\"\n";
+    let (_d, mut app) = make_app(dark_toml, "en");
+    {
+        let page = app.doc.active_page_mut().unwrap();
+        page.camera.x = 0.0;
+        page.camera.y = 0.0;
+        page.camera.zoom = 1.0;
+    }
+
+    let (listener, shared_pinch) = WaylandGestureListener::new_mock();
+    app = app.with_wayland_gestures(Some(listener));
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut t = 0.0;
+    let center = egui::pos2(640.0, 400.0);
+    for _ in 0..2 {
+        step_ui(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(center)],
+        );
+    }
+
+    // 1. Trackpad Point deltas (< 8px and >= 8px) pan immediately by delta * 2.5 with zero trailing lag.
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-4.0, -20.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let cam1 = app.doc.active_page().unwrap().camera;
+    assert!(
+        (cam1.x - 10.0).abs() < 1e-3 && (cam1.y - 50.0).abs() < 1e-3,
+        "expected immediate 2.5x pan (10.0, 50.0), got ({:.3}, {:.3})",
+        cam1.x,
+        cam1.y
+    );
+
+    // Next frame with no scroll events must have zero residual momentum/lag from egui smoothing.
+    step_ui(&ctx, &mut app, &mut t, egui::Modifiers::NONE, vec![]);
+    let cam_after_idle = app.doc.active_page().unwrap().camera;
+    assert!(
+        (cam_after_idle.x - cam1.x).abs() < 1e-4 && (cam_after_idle.y - cam1.y).abs() < 1e-4,
+        "expected zero trailing scroll lag on idle frame"
+    );
+
+    // 2. Native Event::Zoom anchors zoom at the pointer cursor.
+    let anchor = egui::pos2(860.0, 260.0);
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(anchor)],
+    );
+    let vp_before =
+        ViewportTransform::new(app.last_canvas_rect, app.doc.active_page().unwrap().camera);
+    let world_before = vp_before.screen_to_world(anchor);
+
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(anchor), egui::Event::Zoom(1.5)],
+    );
+    let cam_zoom = app.doc.active_page().unwrap().camera;
+    assert!(
+        (cam_zoom.zoom - 1.5).abs() < 1e-3,
+        "expected zoom=1.5 from Event::Zoom, got {}",
+        cam_zoom.zoom
+    );
+    let vp_after = ViewportTransform::new(app.last_canvas_rect, cam_zoom);
+    let world_after = vp_after.screen_to_world(anchor);
+    assert!(
+        (world_before[0] - world_after[0]).abs() < 1e-2
+            && (world_before[1] - world_after[1]).abs() < 1e-2,
+        "pinch zoom must stay anchored at cursor: before={world_before:?}, after={world_after:?}"
+    );
+
+    // 3. WaylandGestureListener pinch zoom + simultaneous two-finger pan.
+    let cam_pre_wl = app.doc.active_page().unwrap().camera;
+    {
+        let mut guard = shared_pinch.lock().unwrap();
+        *guard = PinchDelta {
+            zoom_factor: 2.0,
+            pan_delta: [-15.0, 30.0],
+        };
+    }
+    step_ui(
+        &ctx,
+        &mut app,
+        &mut t,
+        egui::Modifiers::NONE,
+        vec![egui::Event::PointerMoved(center)],
+    );
+    let cam_post_wl = app.doc.active_page().unwrap().camera;
+    assert!(
+        (cam_post_wl.zoom - cam_pre_wl.zoom * 2.0).abs() < 1e-3,
+        "Wayland pinch should multiply zoom by 2.0: pre={}, post={}",
+        cam_pre_wl.zoom,
+        cam_post_wl.zoom
+    );
+    assert!(
+        (cam_post_wl.x - (cam_pre_wl.x + 15.0 / cam_post_wl.zoom)).abs() < 0.5
+            && (cam_post_wl.y - (cam_pre_wl.y - 30.0 / cam_post_wl.zoom)).abs() < 0.5,
+        "Wayland pinch pan delta should shift camera smoothly"
+    );
+}

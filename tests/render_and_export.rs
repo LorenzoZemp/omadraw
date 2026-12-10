@@ -1,7 +1,7 @@
 use omadraw::model::geometry::recompute_bound_arrows;
 use omadraw::model::{
     ArrowRouting, ArrowTerminal, Arrowhead, Binding, CommentAnchor, CommentMessage, CommentThread,
-    DashStyle, Document, FillStyle, GeoKind, PaletteColor, Shape, ShapeKind, ShapeStyle,
+    DashStyle, Document, DrawPoint, FillStyle, GeoKind, PaletteColor, Shape, ShapeKind, ShapeStyle,
     StrokeSize, TextAlign, VerticalAlign,
 };
 use omadraw::omarchy::ThemeSnapshot;
@@ -243,5 +243,259 @@ fn dot_grid_covers_ultrawide_and_zoomed_out_viewport() {
     assert!(
         tl && tr && bl && br,
         "missing dot grid quadrant: tl={tl} tr={tr} bl={bl} br={br}"
+    );
+}
+
+#[test]
+fn variable_width_draw_renders_tapered_png_and_filled_svg_outline() {
+    let mut doc = Document::new("Variable Draw");
+    let mut tapered = Shape::new(
+        "draw_tapered",
+        0.0,
+        0.0,
+        ShapeKind::Draw {
+            points: vec![
+                DrawPoint {
+                    x: 0.0,
+                    y: 0.0,
+                    p: 1.0,
+                },
+                DrawPoint {
+                    x: 80.0,
+                    y: 0.0,
+                    p: 0.85,
+                },
+                DrawPoint {
+                    x: 160.0,
+                    y: 0.0,
+                    p: 0.2,
+                },
+                DrawPoint {
+                    x: 240.0,
+                    y: 0.0,
+                    p: 0.10,
+                },
+            ],
+            is_closed: false,
+            is_complete: true,
+        },
+    );
+    tapered.style = ShapeStyle {
+        color: PaletteColor::Foreground,
+        size: StrokeSize::XL,
+        dash: DashStyle::Draw,
+        ..Default::default()
+    };
+    doc.active_page_mut().unwrap().shapes.push(tapered);
+
+    let theme = ThemeSnapshot::default();
+    let png = render_canvas_png(&doc, None, &theme, None, 480, 200, 32.0).unwrap();
+    let bg = theme.background();
+    let is_ink = |x: u32, y: u32| -> bool {
+        let p = png.get_pixel(x, y);
+        (p[0] as i16 - bg.r() as i16).abs() > 16
+            || (p[1] as i16 - bg.g() as i16).abs() > 16
+            || (p[2] as i16 - bg.b() as i16).abs() > 16
+    };
+
+    let col_ink_span = |x_start: u32, x_end: u32| -> f32 {
+        let mut total = 0usize;
+        let mut cols = 0usize;
+        for x in x_start..x_end {
+            let mut count = 0usize;
+            for y in 0..png.height() {
+                if is_ink(x, y) {
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                total += count;
+                cols += 1;
+            }
+        }
+        assert!(cols > 5, "expected inked columns in [{x_start}..{x_end}]");
+        total as f32 / cols as f32
+    };
+
+    let thick_span = col_ink_span(60, 120);
+    let thin_span = col_ink_span(360, 420);
+    assert!(
+        thick_span > thin_span * 1.5,
+        "expected thick start ({thick_span:.2}px) > 1.5x thin end ({thin_span:.2}px)"
+    );
+
+    let svg_var = export_svg(&doc, None, &theme, None).unwrap();
+    assert!(
+        svg_var.contains("stroke=\"none\""),
+        "variable-pressure SVG should export a filled outline path"
+    );
+
+    // Uniform default pressure (p = 0.5) should keep compact stroked SVG path.
+    let mut doc_uniform = Document::new("Uniform Draw");
+    let mut uniform = Shape::new(
+        "draw_uniform",
+        0.0,
+        0.0,
+        ShapeKind::Draw {
+            points: vec![
+                DrawPoint {
+                    x: 0.0,
+                    y: 0.0,
+                    p: 0.5,
+                },
+                DrawPoint {
+                    x: 120.0,
+                    y: 0.0,
+                    p: 0.5,
+                },
+                DrawPoint {
+                    x: 240.0,
+                    y: 0.0,
+                    p: 0.5,
+                },
+            ],
+            is_closed: false,
+            is_complete: true,
+        },
+    );
+    uniform.style.size = StrokeSize::XL;
+    doc_uniform.active_page_mut().unwrap().shapes.push(uniform);
+    let svg_uniform = export_svg(&doc_uniform, None, &theme, None).unwrap();
+    assert!(
+        svg_uniform.contains("fill=\"none\" stroke=")
+            && svg_uniform.contains("stroke-width=\"9.00\""),
+        "uniform-pressure SVG should keep stroked path: {svg_uniform}"
+    );
+}
+
+#[test]
+fn variable_width_draw_has_no_slits_on_rapid_tapers_and_hairpins() {
+    use omadraw::model::geometry::page_content_bounds;
+    use omadraw::model::sketch::smooth_freehand_points;
+
+    let mut doc = Document::new("Slit Check");
+    let raw_points = vec![
+        DrawPoint {
+            x: 0.0,
+            y: 0.0,
+            p: 0.05,
+        },
+        DrawPoint {
+            x: 30.0,
+            y: 2.0,
+            p: 0.4,
+        },
+        DrawPoint {
+            x: 55.0,
+            y: 4.0,
+            p: 1.0,
+        },
+        DrawPoint {
+            x: 80.0,
+            y: 5.0,
+            p: 0.2,
+        },
+        DrawPoint {
+            x: 115.0,
+            y: 6.0,
+            p: 0.95,
+        },
+        // Sharp ~170-degree hairpin turnaround with rapid width change
+        DrawPoint {
+            x: 140.0,
+            y: 8.0,
+            p: 1.0,
+        },
+        DrawPoint {
+            x: 120.0,
+            y: 16.0,
+            p: 0.65,
+        },
+        DrawPoint {
+            x: 60.0,
+            y: 45.0,
+            p: 0.1,
+        },
+        DrawPoint {
+            x: 10.0,
+            y: 70.0,
+            p: 0.9,
+        },
+    ];
+    let mut shape = Shape::new(
+        "draw_hairpin",
+        0.0,
+        0.0,
+        ShapeKind::Draw {
+            points: raw_points.clone(),
+            is_closed: false,
+            is_complete: true,
+        },
+    );
+    shape.style = ShapeStyle {
+        color: PaletteColor::Foreground,
+        size: StrokeSize::XL,
+        dash: DashStyle::Draw,
+        ..Default::default()
+    };
+    doc.active_page_mut().unwrap().shapes.push(shape);
+
+    let width = 520u32;
+    let height = 320u32;
+    let padding = 32.0f32;
+    let theme = ThemeSnapshot::default();
+    let png = render_canvas_png(&doc, None, &theme, None, width, height, padding).unwrap();
+
+    let page = doc.active_page().unwrap();
+    let padded = page_content_bounds(page).unwrap().expand(padding.max(16.0));
+    let zoom = ((width as f32 / padded.width().max(1.0))
+        .min(height as f32 / padded.height().max(1.0)))
+    .clamp(0.05, 4.0);
+    let center = padded.center();
+    let to_img = |wx: f32, wy: f32| -> [f32; 2] {
+        [
+            width as f32 * 0.5 + (wx - center[0]) * zoom,
+            height as f32 * 0.5 + (wy - center[1]) * zoom,
+        ]
+    };
+
+    let bg = theme.background();
+    let is_ink = |px: i32, py: i32| -> bool {
+        if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
+            return false;
+        }
+        let p = png.get_pixel(px as u32, py as u32);
+        (p[0] as i16 - bg.r() as i16).abs() > 24
+            || (p[1] as i16 - bg.g() as i16).abs() > 24
+            || (p[2] as i16 - bg.b() as i16).abs() > 24
+    };
+    let has_ink_near = |sx: f32, sy: f32| -> bool {
+        let cx = sx.round() as i32;
+        let cy = sy.round() as i32;
+        (-1..=1).any(|dy| (-1..=1).any(|dx| is_ink(cx + dx, cy + dy)))
+    };
+
+    let smooth = smooth_freehand_points(&raw_points, false);
+    let mut sampled = 0usize;
+    let mut missed = 0usize;
+    for w in smooth.windows(2) {
+        let a = to_img(w[0].x, w[0].y);
+        let b = to_img(w[1].x, w[1].y);
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let steps = (len * 2.0).ceil().max(1.0) as usize;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let sx = a[0] + (b[0] - a[0]) * t;
+            let sy = a[1] + (b[1] - a[1]) * t;
+            sampled += 1;
+            if !has_ink_near(sx, sy) {
+                missed += 1;
+            }
+        }
+    }
+    assert!(sampled > 200);
+    assert_eq!(
+        missed, 0,
+        "found {missed}/{sampled} unpainted centerline samples (slits) along variable-width hairpin"
     );
 }

@@ -7,8 +7,9 @@ use crate::model::geometry::{
     shape_local_bounds, shape_world_origin, Aabb,
 };
 use crate::model::sketch::{
-    dash_lengths, dashed_polyline, geo_fill_polygon, geo_stroke_polylines,
-    hachure_lines_for_polygon, smooth_freehand_polyline, styled_segment,
+    dash_lengths, dashed_draw_points, dashed_polyline, geo_fill_polygon, geo_stroke_polylines,
+    hachure_lines_for_polygon, has_non_default_pressure, smooth_freehand_points,
+    stroke_width_for_pressure, styled_segment, variable_stroke_outline_contours,
 };
 use crate::model::{
     ArrowRouting, Arrowhead, DashStyle, Document, FillStyle, FontFamily, GeoKind, PaletteColor,
@@ -294,27 +295,26 @@ fn write_shape_svg(
         ShapeKind::Draw {
             points, is_closed, ..
         } => {
-            let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
-            if pts.len() == 1 {
+            if points.len() == 1 {
+                let r = stroke_width_for_pressure(stroke_w, points[0].p) * 0.5;
                 let _ = writeln!(
                     out,
                     r#"    <circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="{stroke_col}" />"#,
-                    pts[0][0],
-                    pts[0][1],
-                    stroke_w * 0.5
+                    points[0].x, points[0].y, r
                 );
-            } else if pts.len() >= 2 {
-                let smooth = smooth_freehand_polyline(&pts, *is_closed);
-                if smooth.len() >= 3 {
+            } else if points.len() >= 2 {
+                let smooth = smooth_freehand_points(points, *is_closed);
+                let smooth_xy: Vec<[f32; 2]> = smooth.iter().map(|p| [p.x, p.y]).collect();
+                if smooth_xy.len() >= 3 {
                     let (fill_hex, fill_op) = fill_attr(theme, shape.style.color, shape.style.fill);
                     if fill_op > 0.0 {
                         let _ = writeln!(
                             out,
                             r#"    <path d="{}" fill="{fill_hex}" fill-opacity="{fill_op:.2}" stroke="none" />"#,
-                            polyline_d(&smooth, true)
+                            polyline_d(&smooth_xy, true)
                         );
                     } else if shape.style.fill == FillStyle::Pattern {
-                        for (a, b) in hachure_lines_for_polygon(&smooth, 9.0) {
+                        for (a, b) in hachure_lines_for_polygon(&smooth_xy, 9.0) {
                             let _ = writeln!(
                                 out,
                                 r#"    <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{stroke_col}" stroke-opacity="0.48" stroke-width="{:.2}" stroke-linecap="round" />"#,
@@ -327,25 +327,65 @@ fn write_shape_svg(
                         }
                     }
                 }
-                match shape.style.dash {
-                    DashStyle::Dashed | DashStyle::Dotted => {
-                        let (d, g) = dash_lengths(shape.style.dash, stroke_w);
-                        for seg in dashed_polyline(&smooth, d, g, *is_closed) {
-                            if seg.len() >= 2 {
+                if !has_non_default_pressure(&smooth) {
+                    match shape.style.dash {
+                        DashStyle::Dashed | DashStyle::Dotted => {
+                            let (d, g) = dash_lengths(shape.style.dash, stroke_w);
+                            for seg in dashed_polyline(&smooth_xy, d, g, *is_closed) {
+                                if seg.len() >= 2 {
+                                    let _ = writeln!(
+                                        out,
+                                        r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
+                                        polyline_d(&seg, false)
+                                    );
+                                }
+                            }
+                        }
+                        DashStyle::Draw | DashStyle::Solid => {
+                            let _ = writeln!(
+                                out,
+                                r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
+                                polyline_d(&smooth_xy, *is_closed)
+                            );
+                        }
+                    }
+                } else {
+                    match shape.style.dash {
+                        DashStyle::Dashed | DashStyle::Dotted => {
+                            let (d, g) = dash_lengths(shape.style.dash, stroke_w);
+                            for sub in dashed_draw_points(&smooth, d, g, *is_closed) {
+                                if sub.len() >= 2 {
+                                    let contours =
+                                        variable_stroke_outline_contours(&sub, stroke_w, false);
+                                    let d_attr: String = contours
+                                        .iter()
+                                        .map(|c| polyline_d(c, true))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    if !d_attr.is_empty() {
+                                        let _ = writeln!(
+                                            out,
+                                            r#"    <path d="{d_attr}" fill="{stroke_col}" stroke="none" />"#,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        DashStyle::Draw | DashStyle::Solid => {
+                            let contours =
+                                variable_stroke_outline_contours(&smooth, stroke_w, *is_closed);
+                            let d_attr: String = contours
+                                .iter()
+                                .map(|c| polyline_d(c, true))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if !d_attr.is_empty() {
                                 let _ = writeln!(
                                     out,
-                                    r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
-                                    polyline_d(&seg, false)
+                                    r#"    <path d="{d_attr}" fill="{stroke_col}" stroke="none" />"#,
                                 );
                             }
                         }
-                    }
-                    DashStyle::Draw | DashStyle::Solid => {
-                        let _ = writeln!(
-                            out,
-                            r#"    <path d="{}" fill="none" stroke="{stroke_col}" stroke-width="{stroke_w:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
-                            polyline_d(&smooth, *is_closed)
-                        );
                     }
                 }
             }

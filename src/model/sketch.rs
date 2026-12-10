@@ -1,4 +1,6 @@
-use super::{DashStyle, GeoKind};
+use std::collections::VecDeque;
+
+use super::{DashStyle, DrawPoint, GeoKind};
 
 /// Deterministic SplitMix64 PRNG seeded from shape ID so hand-drawn strokes stay rock-steady across frames.
 #[derive(Debug, Clone)]
@@ -131,6 +133,516 @@ pub fn smooth_freehand_polyline(pts: &[[f32; 2]], closed: bool) -> Vec<[f32; 2]>
         out.push(filtered[n - 1]);
     }
     out
+}
+
+/// Maps pointer speed in logical screen points/sec to a stroke pressure in `[0.05, 1.0]`.
+/// Slow/deliberate movement approaches `1.0` (thick); fast flicks drop toward `0.05` (thin).
+pub fn velocity_to_pressure(speed_pts_per_sec: f32) -> f32 {
+    let v = speed_pts_per_sec.max(0.0);
+    (1.0 / (1.0 + (v / 250.0_f32).powf(1.4))).clamp(0.05, 1.0)
+}
+
+/// Sliding-window arc-length velocity tracker for responsive mid-stroke flicks at any frame rate.
+#[derive(Debug, Clone)]
+pub struct StrokeVelocityTracker {
+    samples: VecDeque<([f32; 2], f64)>,
+    smoothed_pressure: f32,
+    initialized: bool,
+}
+
+impl StrokeVelocityTracker {
+    pub fn new(start_screen: [f32; 2], now: f64) -> Self {
+        let mut samples = VecDeque::with_capacity(16);
+        samples.push_back((start_screen, now));
+        Self {
+            samples,
+            smoothed_pressure: 0.5,
+            initialized: false,
+        }
+    }
+
+    pub fn observe(&mut self, screen_pos: [f32; 2], now: f64) {
+        if let Some(&(back_pos, back_t)) = self.samples.back() {
+            let moved = dist_pt(back_pos, screen_pos) >= 0.1;
+            if moved {
+                if now > back_t {
+                    self.samples.push_back((screen_pos, now));
+                } else if let Some(back) = self.samples.back_mut() {
+                    back.0 = screen_pos;
+                }
+            } else if now - back_t >= 0.016 {
+                self.samples.push_back((screen_pos, now));
+            }
+        } else {
+            self.samples.push_back((screen_pos, now));
+        }
+
+        while self.samples.len() > 2 && now - self.samples[0].1 > 0.040 {
+            self.samples.pop_front();
+        }
+        while self.samples.len() > 64 {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn current_speed(&self) -> f32 {
+        if self.samples.len() < 2 {
+            return 0.0;
+        }
+        let dt = (self.samples.back().unwrap().1 - self.samples.front().unwrap().1) as f32;
+        if !dt.is_finite() || dt < 1e-4 {
+            return 0.0;
+        }
+        let mut path_len = 0.0_f32;
+        for i in 1..self.samples.len() {
+            path_len += dist_pt(self.samples[i - 1].0, self.samples[i].0);
+        }
+        path_len / dt
+    }
+
+    /// Computes the next smoothed pressure and returns `(pressure, just_initialized)`.
+    pub fn sample_pressure(&mut self, dt_since_last_push: f32) -> (f32, bool) {
+        let target_p = velocity_to_pressure(self.current_speed());
+        if !self.initialized {
+            self.smoothed_pressure = target_p;
+            self.initialized = true;
+            (self.smoothed_pressure, true)
+        } else {
+            let dt = dt_since_last_push.clamp(0.001, 0.25);
+            let alpha = 1.0 - (-dt / 0.015_f32).exp();
+            self.smoothed_pressure += (target_p - self.smoothed_pressure) * alpha;
+            (self.smoothed_pressure, false)
+        }
+    }
+}
+
+/// Maps normalized pressure `p` in `[0.0, 1.0]` to stroke width relative to `base_width`.
+/// `p = 0.5` maps to `1.0x`, `p = 0.0` maps to `0.50x`, and `p = 1.0` maps to `1.40x`.
+pub fn stroke_width_for_pressure(base_width: f32, p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    let scale = if p >= 0.5 {
+        1.0 + 0.40 * (2.0 * p - 1.0)
+    } else {
+        1.0 + 0.50 * (2.0 * p - 1.0)
+    };
+    base_width * scale
+}
+
+/// Returns true if any point has a non-default pressure (`p != 0.5`).
+pub fn has_non_default_pressure(pts: &[DrawPoint]) -> bool {
+    pts.iter().any(|pt| (pt.p - 0.5).abs() > 1e-3)
+}
+
+/// Smooths a raw freehand `DrawPoint` stroke into a `C^1`-continuous spline while interpolating `p`.
+pub fn smooth_freehand_points(pts: &[DrawPoint], closed: bool) -> Vec<DrawPoint> {
+    let mut raw: Vec<DrawPoint> = Vec::with_capacity(pts.len());
+    for &pt in pts {
+        if raw
+            .last()
+            .is_none_or(|prev| dist_pt([prev.x, prev.y], [pt.x, pt.y]) >= 0.5)
+        {
+            raw.push(pt);
+        }
+    }
+    if closed
+        && raw.len() > 2
+        && dist_pt(
+            [raw[0].x, raw[0].y],
+            [raw.last().unwrap().x, raw.last().unwrap().y],
+        ) < 0.5
+    {
+        raw.pop();
+    }
+    let n = raw.len();
+    if n <= 2 {
+        return raw;
+    }
+
+    let mut filtered = raw.clone();
+    if n >= 4 {
+        for i in 0..n {
+            if !closed && (i == 0 || i == n - 1) {
+                continue;
+            }
+            let prev = raw[(i + n - 1) % n];
+            let cur = raw[i];
+            let next = raw[(i + 1) % n];
+            filtered[i] = DrawPoint {
+                x: 0.2 * prev.x + 0.6 * cur.x + 0.2 * next.x,
+                y: 0.2 * prev.y + 0.6 * cur.y + 0.2 * next.y,
+                p: 0.2 * prev.p + 0.6 * cur.p + 0.2 * next.p,
+            };
+        }
+    }
+
+    let mids: Vec<DrawPoint> = (0..n)
+        .map(|i| {
+            let a = filtered[i];
+            let b = filtered[(i + 1) % n];
+            DrawPoint {
+                x: (a.x + b.x) * 0.5,
+                y: (a.y + b.y) * 0.5,
+                p: (a.p + b.p) * 0.5,
+            }
+        })
+        .collect();
+
+    let append_quad = |out: &mut Vec<DrawPoint>, a: DrawPoint, c: DrawPoint, b: DrawPoint| {
+        let mid_ab = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5];
+        let dev = dist_pt([c.x, c.y], mid_ab);
+        let chord = dist_pt([a.x, a.y], [b.x, b.y]);
+        let steps = ((dev / 0.25).sqrt().ceil() as usize)
+            .max((chord / 10.0).ceil() as usize)
+            .clamp(2, 14);
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let [x, y] = eval_quad_bezier([a.x, a.y], [c.x, c.y], [b.x, b.y], t);
+            let p = u * u * a.p + 2.0 * u * t * c.p + t * t * b.p;
+            out.push(DrawPoint { x, y, p });
+        }
+    };
+
+    let mut out = Vec::with_capacity(n * 4);
+    if closed {
+        out.push(mids[n - 1]);
+        for i in 0..n {
+            let a = mids[(i + n - 1) % n];
+            let c = filtered[i];
+            let b = mids[i];
+            append_quad(&mut out, a, c, b);
+        }
+    } else {
+        out.push(filtered[0]);
+        out.push(mids[0]);
+        for i in 1..(n - 1) {
+            append_quad(&mut out, mids[i - 1], filtered[i], mids[i]);
+        }
+        out.push(filtered[n - 1]);
+    }
+    out
+}
+
+/// Walks continuous arc length along `pts` and splits it into dash/gap sub-strokes while interpolating `p`.
+pub fn dashed_draw_points(
+    pts: &[DrawPoint],
+    dash_len: f32,
+    gap_len: f32,
+    closed: bool,
+) -> Vec<Vec<DrawPoint>> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let dash_len = dash_len.max(0.25);
+    let gap_len = gap_len.max(1.0);
+
+    let mut out = Vec::new();
+    let mut cur: Vec<DrawPoint> = Vec::new();
+    let mut in_dash = true;
+    let mut remaining = dash_len;
+    let mut dash_start_dir: Option<[f32; 2]> = None;
+
+    let push_finished_dash =
+        |cur: &mut Vec<DrawPoint>, dir: Option<[f32; 2]>, out: &mut Vec<Vec<DrawPoint>>| {
+            if cur.is_empty() {
+                return;
+            }
+            if cur.len() == 1 {
+                let d = dir.unwrap_or([1.0, 0.0]);
+                let p0 = cur[0];
+                cur.push(DrawPoint {
+                    x: p0.x + d[0] * 0.25,
+                    y: p0.y + d[1] * 0.25,
+                    p: p0.p,
+                });
+            }
+            out.push(std::mem::take(cur));
+        };
+
+    let edge_count = if closed && pts.len() >= 3 {
+        pts.len()
+    } else {
+        pts.len() - 1
+    };
+
+    for i in 0..edge_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len < 1e-4 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let mut pos = 0.0;
+
+        while pos < len - 1e-4 {
+            let take = (len - pos).min(remaining);
+            let t0 = pos / len;
+            let t1 = (pos + take) / len;
+            let p0 = DrawPoint {
+                x: a.x + dx * t0,
+                y: a.y + dy * t0,
+                p: a.p + (b.p - a.p) * t0,
+            };
+            let p1 = DrawPoint {
+                x: a.x + dx * t1,
+                y: a.y + dy * t1,
+                p: a.p + (b.p - a.p) * t1,
+            };
+            if in_dash {
+                if cur.is_empty() {
+                    cur.push(p0);
+                    dash_start_dir = Some([ux, uy]);
+                }
+                if cur
+                    .last()
+                    .is_none_or(|prev| dist_pt([prev.x, prev.y], [p1.x, p1.y]) >= 1e-3)
+                {
+                    cur.push(p1);
+                }
+            }
+            pos += take;
+            remaining -= take;
+            if remaining <= 1e-4 {
+                if in_dash {
+                    push_finished_dash(&mut cur, dash_start_dir.take(), &mut out);
+                    in_dash = false;
+                    remaining = gap_len;
+                } else {
+                    in_dash = true;
+                    remaining = dash_len;
+                }
+            }
+        }
+    }
+
+    if in_dash && !cur.is_empty() {
+        push_finished_dash(&mut cur, dash_start_dir.take(), &mut out);
+    }
+
+    out
+}
+
+/// Computes closed filled outline contour(s) for a variable-width `DrawPoint` stroke (used by SVG export).
+pub fn variable_stroke_outline_contours(
+    pts: &[DrawPoint],
+    base_width: f32,
+    closed: bool,
+) -> Vec<Vec<[f32; 2]>> {
+    let mut clean: Vec<DrawPoint> = Vec::with_capacity(pts.len());
+    for &pt in pts {
+        if clean
+            .last()
+            .is_none_or(|prev| dist_pt([prev.x, prev.y], [pt.x, pt.y]) >= 0.25)
+        {
+            clean.push(pt);
+        }
+    }
+    if closed
+        && clean.len() > 2
+        && dist_pt(
+            [clean[0].x, clean[0].y],
+            [clean.last().unwrap().x, clean.last().unwrap().y],
+        ) < 0.25
+    {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    if clean.len() == 1 {
+        let r = (stroke_width_for_pressure(base_width, clean[0].p) * 0.5).max(0.25);
+        let steps = 16usize;
+        let circle = (0..steps)
+            .map(|i| {
+                let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                [clean[0].x + r * a.cos(), clean[0].y + r * a.sin()]
+            })
+            .collect();
+        return vec![circle];
+    }
+
+    let n_pts = clean.len();
+    let seg_count = if closed { n_pts } else { n_pts - 1 };
+    let radii: Vec<f32> = clean
+        .iter()
+        .map(|pt| (stroke_width_for_pressure(base_width, pt.p) * 0.5).max(0.25))
+        .collect();
+
+    struct SegInfo {
+        u: [f32; 2],
+        n: [f32; 2],
+        phi: f32,
+        n_pos: [f32; 2],
+        n_neg: [f32; 2],
+    }
+
+    let mut segs = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let a = clean[i];
+        let b = clean[(i + 1) % n_pts];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let d = dx.hypot(dy).max(1e-4);
+        let u = [dx / d, dy / d];
+        let n = [-u[1], u[0]];
+        let sin_phi = ((radii[i] - radii[(i + 1) % n_pts]) / d).clamp(-0.95, 0.95);
+        let phi = sin_phi.asin();
+        let cos_phi = (1.0 - sin_phi * sin_phi).sqrt();
+        let n_pos = [
+            n[0] * cos_phi + u[0] * sin_phi,
+            n[1] * cos_phi + u[1] * sin_phi,
+        ];
+        let n_neg = [
+            -n[0] * cos_phi + u[0] * sin_phi,
+            -n[1] * cos_phi + u[1] * sin_phi,
+        ];
+        segs.push(SegInfo {
+            u,
+            n,
+            phi,
+            n_pos,
+            n_neg,
+        });
+    }
+
+    let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+    let dot = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1];
+
+    let push_rotated_arc =
+        |out: &mut Vec<[f32; 2]>, center: [f32; 2], r: f32, from_n: [f32; 2], delta_angle: f32| {
+            let steps = ((delta_angle.abs() * r / 1.5).ceil() as usize).clamp(2, 20);
+            for k in 0..=steps {
+                let a = delta_angle * (k as f32 / steps as f32);
+                let (s, c) = a.sin_cos();
+                let dir = [from_n[0] * c - from_n[1] * s, from_n[0] * s + from_n[1] * c];
+                out.push([center[0] + dir[0] * r, center[1] + dir[1] * r]);
+            }
+        };
+
+    if !closed {
+        let mut contour = Vec::with_capacity(n_pts * 4);
+        contour.push([
+            clean[0].x + segs[0].n_pos[0] * radii[0],
+            clean[0].y + segs[0].n_pos[1] * radii[0],
+        ]);
+        for i in 1..(n_pts - 1) {
+            let prev = &segs[i - 1];
+            let next = &segs[i];
+            let r = radii[i];
+            let c = [clean[i].x, clean[i].y];
+            if dot(prev.u, next.u) < -0.999 {
+                push_rotated_arc(&mut contour, c, r, prev.n_pos, -std::f32::consts::PI);
+            } else {
+                let turn = cross(prev.u, next.u).atan2(dot(prev.u, next.u));
+                let delta_pos = turn + prev.phi - next.phi;
+                if delta_pos < -1e-4 {
+                    push_rotated_arc(&mut contour, c, r, prev.n_pos, delta_pos);
+                } else {
+                    contour.push([c[0] + prev.n_pos[0] * r, c[1] + prev.n_pos[1] * r]);
+                    contour.push([c[0] + next.n_pos[0] * r, c[1] + next.n_pos[1] * r]);
+                }
+            }
+        }
+        let last = &segs[seg_count - 1];
+        let r_last = radii[n_pts - 1];
+        let c_last = [clean[n_pts - 1].x, clean[n_pts - 1].y];
+        let a_start = std::f32::consts::FRAC_PI_2 - last.phi;
+        let a_end = -a_start;
+        let cap_steps = ((r_last * 1.5).ceil() as usize).clamp(6, 16);
+        for k in 0..=cap_steps {
+            let t = k as f32 / cap_steps as f32;
+            let a = a_start + (a_end - a_start) * t;
+            let dir = [
+                last.u[0] * a.cos() + last.n[0] * a.sin(),
+                last.u[1] * a.cos() + last.n[1] * a.sin(),
+            ];
+            contour.push([c_last[0] + dir[0] * r_last, c_last[1] + dir[1] * r_last]);
+        }
+
+        for i in (1..(n_pts - 1)).rev() {
+            let prev = &segs[i - 1];
+            let next = &segs[i];
+            let r = radii[i];
+            let c = [clean[i].x, clean[i].y];
+            if dot(prev.u, next.u) < -0.999 {
+                contour.push([c[0] + next.n_neg[0] * r, c[1] + next.n_neg[1] * r]);
+                contour.push([c[0] + prev.n_neg[0] * r, c[1] + prev.n_neg[1] * r]);
+            } else {
+                let turn = cross(prev.u, next.u).atan2(dot(prev.u, next.u));
+                let delta_neg = turn + next.phi - prev.phi;
+                if delta_neg > 1e-4 {
+                    push_rotated_arc(&mut contour, c, r, next.n_neg, -delta_neg);
+                } else {
+                    contour.push([c[0] + next.n_neg[0] * r, c[1] + next.n_neg[1] * r]);
+                    contour.push([c[0] + prev.n_neg[0] * r, c[1] + prev.n_neg[1] * r]);
+                }
+            }
+        }
+        let first = &segs[0];
+        let r_0 = radii[0];
+        let c_0 = [clean[0].x, clean[0].y];
+        let a0_start = 3.0 * std::f32::consts::FRAC_PI_2 + first.phi;
+        let a0_end = std::f32::consts::FRAC_PI_2 - first.phi;
+        let cap_steps0 = ((r_0 * 1.5).ceil() as usize).clamp(6, 16);
+        for k in 0..=cap_steps0 {
+            let t = k as f32 / cap_steps0 as f32;
+            let a = a0_start + (a0_end - a0_start) * t;
+            let dir = [
+                first.u[0] * a.cos() + first.n[0] * a.sin(),
+                first.u[1] * a.cos() + first.n[1] * a.sin(),
+            ];
+            contour.push([c_0[0] + dir[0] * r_0, c_0[1] + dir[1] * r_0]);
+        }
+
+        vec![contour]
+    } else {
+        let mut pos_loop = Vec::with_capacity(n_pts * 2);
+        for i in 0..n_pts {
+            let prev = &segs[(i + seg_count - 1) % seg_count];
+            let next = &segs[i];
+            let r = radii[i];
+            let c = [clean[i].x, clean[i].y];
+            if dot(prev.u, next.u) < -0.999 {
+                push_rotated_arc(&mut pos_loop, c, r, prev.n_pos, -std::f32::consts::PI);
+            } else {
+                let turn = cross(prev.u, next.u).atan2(dot(prev.u, next.u));
+                let delta_pos = turn + prev.phi - next.phi;
+                if delta_pos < -1e-4 {
+                    push_rotated_arc(&mut pos_loop, c, r, prev.n_pos, delta_pos);
+                } else {
+                    pos_loop.push([c[0] + prev.n_pos[0] * r, c[1] + prev.n_pos[1] * r]);
+                    pos_loop.push([c[0] + next.n_pos[0] * r, c[1] + next.n_pos[1] * r]);
+                }
+            }
+        }
+
+        let mut neg_loop = Vec::with_capacity(n_pts * 2);
+        for i in (0..n_pts).rev() {
+            let prev = &segs[(i + seg_count - 1) % seg_count];
+            let next = &segs[i];
+            let r = radii[i];
+            let c = [clean[i].x, clean[i].y];
+            if dot(prev.u, next.u) < -0.999 {
+                neg_loop.push([c[0] + next.n_neg[0] * r, c[1] + next.n_neg[1] * r]);
+                neg_loop.push([c[0] + prev.n_neg[0] * r, c[1] + prev.n_neg[1] * r]);
+            } else {
+                let turn = cross(prev.u, next.u).atan2(dot(prev.u, next.u));
+                let delta_neg = turn + next.phi - prev.phi;
+                if delta_neg > 1e-4 {
+                    push_rotated_arc(&mut neg_loop, c, r, next.n_neg, -delta_neg);
+                } else {
+                    neg_loop.push([c[0] + next.n_neg[0] * r, c[1] + next.n_neg[1] * r]);
+                    neg_loop.push([c[0] + prev.n_neg[0] * r, c[1] + prev.n_neg[1] * r]);
+                }
+            }
+        }
+
+        vec![pos_loop, neg_loop]
+    }
 }
 
 /// Generates one or two organic polylines for a straight segment when `DashStyle::Draw` is active,

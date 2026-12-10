@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use super::sketch::stroke_width_for_pressure;
 use super::{new_id, ArrowRouting, ArrowTerminal, GeoKind, Page, Shape, ShapeKind};
 
 /// Axis-aligned bounding box in local or world coordinates.
@@ -377,14 +378,16 @@ pub fn hit_test_shape(page: &Page, shape: &Shape, world_pt: [f32; 2], tolerance:
         }
         ShapeKind::Text { .. } => local_bounds.expand(tolerance).contains_point(local_pt),
         ShapeKind::Draw { points, .. } => {
+            let base_w = shape.style.size.px();
             if points.len() == 1 {
                 let dx = local_pt[0] - points[0].x;
                 let dy = local_pt[1] - points[0].y;
-                return (dx * dx + dy * dy).sqrt() <= tolerance + 4.0;
+                let r = (stroke_width_for_pressure(base_w, points[0].p) * 0.5).max(4.0);
+                return (dx * dx + dy * dy).sqrt() <= tolerance + r;
             }
             points.windows(2).any(|w| {
-                dist_point_to_segment(local_pt, [w[0].x, w[0].y], [w[1].x, w[1].y])
-                    <= tolerance + 4.0
+                let r = (stroke_width_for_pressure(base_w, w[0].p.max(w[1].p)) * 0.5).max(4.0);
+                dist_point_to_segment(local_pt, [w[0].x, w[0].y], [w[1].x, w[1].y]) <= tolerance + r
             })
         }
         ShapeKind::Line { points } => points

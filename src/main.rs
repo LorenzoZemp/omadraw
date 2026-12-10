@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 use omadraw::agent::cli::{try_run_cli, CliDispatch};
 use omadraw::agent::server::AgentServerHandle;
 use omadraw::agent::SharedBoard;
-use omadraw::omarchy::{OmarchyTheme, SystemFont, Translator};
+use omadraw::omarchy::{OmarchyTheme, SystemFont, Translator, WaylandGestureListener};
 use omadraw::ui::{render_window_png, OmadrawApp};
+#[cfg(target_os = "linux")]
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 fn install_crash_logger() {
     std::panic::set_hook(Box::new(|info| {
@@ -128,6 +130,15 @@ fn main() {
                 None,
             )
             .with_system_font(system_font);
+            #[cfg(target_os = "linux")]
+            if let (Ok(dh), Ok(wh)) = (cc.display_handle(), cc.window_handle()) {
+                let ctx_g = cc.egui_ctx.clone();
+                app = app.with_wayland_gestures(WaylandGestureListener::start_from_handles(
+                    dh.as_raw(),
+                    wh.as_raw(),
+                    Arc::new(move || ctx_g.request_repaint()),
+                ));
+            }
             app.apply_system_font(&cc.egui_ctx);
 
             let board = Arc::new(Mutex::new(SharedBoard::new(
