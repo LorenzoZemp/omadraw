@@ -79,6 +79,9 @@ omadraw screenshot --file architecture.omadraw --out /tmp/preview.png --json
 
 install -Dm755 target/release/omadraw ~/.local/bin/omadraw
 install -Dm644 share/omadraw.desktop ~/.local/share/applications/omadraw.desktop
-install -Dm644 share/omadraw.png ~/.local/share/icons/hicolor/512x512/apps/omadraw.png
+for set in papercraft original arcade; do
+  install -Dm644 share/omadraw.svg.tpl ~/.config/omarchy/icons/$set/omadraw.svg.tpl
+done
+omarchy-theme-set-icons 2>/dev/null || install -Dm644 share/omadraw.svg ~/.local/share/icons/hicolor/scalable/apps/omadraw.svg
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 ```
